@@ -123,8 +123,15 @@ class ReaderActivity : Activity(), DocView.Listener {
             setPadding(dpi(4f), dpi(2f), dpi(4f), dpi(2f))
             elevation = dp(3f)
         }
-        pageLabel = iconBtn("") { askPage() }.apply { setTypeface(typeface, Typeface.BOLD) }
+        dock.addView(iconBtn("◀ 이전") { turn(-1) })
+        // 쪽 번호를 누르면 원하는 쪽으로 이동
+        pageLabel = iconBtn("") { askPage() }.apply {
+            setTypeface(typeface, Typeface.BOLD)
+            background = rounded(Color.parseColor("#f1efea"), dp(10f))
+        }
         dock.addView(pageLabel)
+        dock.addView(iconBtn("다음 ▶") { turn(1) })
+        dock.addView(divider())
         dock.addView(iconBtn("－") { view.setZoom(view.zoom / 1.25f) })
         dock.addView(iconBtn("맞춤") { view.setZoom(1f) })
         dock.addView(iconBtn("＋") { view.setZoom(view.zoom * 1.25f) })
@@ -210,9 +217,23 @@ class ReaderActivity : Activity(), DocView.Listener {
         }
     }
 
+    private fun turn(d: Int) {
+        if (!loaded) return
+        view.goToPage((view.page + d).coerceIn(0, doc.pages - 1))
+    }
+
+    /** 음량 버튼으로도 쪽을 넘긴다 (위 = 이전, 아래 = 다음) */
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (loaded) when (keyCode) {
+            android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_PAGE_UP -> { turn(-1); return true }
+            android.view.KeyEvent.KEYCODE_VOLUME_DOWN, android.view.KeyEvent.KEYCODE_PAGE_DOWN -> { turn(1); return true }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun askPage() {
         if (!loaded) return
-        askText("몇 쪽으로 갈까요? (1~${doc.pages})", "${view.page + 1}", ok = "이동") { s ->
+        askText("몇 쪽으로 갈까요? (1~${doc.pages})", "${view.page + 1}", ok = "이동", number = true) { s ->
             s.toIntOrNull()?.let { view.goToPage((it - 1).coerceIn(0, doc.pages - 1)) }
         }
     }

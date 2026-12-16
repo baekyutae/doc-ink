@@ -39,11 +39,12 @@ fun Activity.confirm(msg: String, ok: String, onOk: () -> Unit) {
 }
 
 /** 글자 입력 창 */
-fun Activity.askText(title: String, value: String = "", ok: String = "확인", password: Boolean = false, onOk: (String) -> Unit) {
+fun Activity.askText(title: String, value: String = "", ok: String = "확인", password: Boolean = false, number: Boolean = false, onOk: (String) -> Unit) {
     val input = EditText(this).apply {
         setText(value); setSelectAllOnFocus(true); setSingleLine()
         textSize = 17f
         if (password) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        if (number) inputType = InputType.TYPE_CLASS_NUMBER
     }
     val box = FrameLayout(this).apply { setPadding(dpi(20f), dpi(8f), dpi(20f), 0); addView(input) }
     val d = AlertDialog.Builder(this).setTitle(title).setView(box)

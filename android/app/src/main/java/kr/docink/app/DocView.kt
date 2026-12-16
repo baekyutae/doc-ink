@@ -1,0 +1,542 @@
+package kr.docink.app
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
+import android.view.View
+import android.widget.OverScroller
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * 문서 페이지를 세로로 늘어놓고 그 위에 필기하는 뷰.
+ *
+ * - 페이지는 렌더 스레드에서 비트맵으로 한 번 그려 두고, 스크롤·확대 때는 그 비트맵만 옮긴다(가볍다).
+ * - 손가락만 되는 기기: 한 손가락 = 필기, 두 손가락 = 이동·확대. 손바닥(넓은 접촉)은 무시.
+ * - 펜(S펜 등)이 감지되면 손가락은 이동 전용이 된다.
+ */
+class DocView(context: Context) : View(context) {
+
+    interface Listener {
+        fun onPageChanged(page: Int, count: Int)
+        fun onInkChanged()
+        fun onHistoryChanged(canUndo: Boolean, canRedo: Boolean)
+        fun onViewChanged()
+        fun onRenderError(msg: String)
+    }
+
+    var listener: Listener? = null
+
+    // ---------- 도구 ----------
+    var tool = "pen" // hand | pen | hl | eraser
+    var toolColor = Color.parseColor("#1b1b1b")
+    var toolWidth = 2.2f // 문서 단위(펜·형광펜), 지우개는 dp
+    var penSeen = false
+
+    private val dp = resources.displayMetrics.density
+    private val palmPx = 16f / 25.4f * resources.displayMetrics.xdpi // 16mm 이상 접촉은 손바닥
+
+    // ---------- 문서 ----------
+    private var renderer: DocRenderer? = null
+    private var pw = FloatArray(0) // 페이지 폭(문서 단위)
+    private var ph = FloatArray(0)
+    private var maxPw = 1f
+    var ink = InkBook(); private set
+    private var generation = 0
+
+    // ---------- 배치 (확대 1배 기준 px, 실제 = × zoom) ----------
+    private val gapBase get() = 12 * dp
+    private val marginBase get() = 12 * dp
+    private var fitW = 1f // 가장 넓은 페이지의 확대 1배 폭
+    private var tops = FloatArray(0) // 확대 1배 기준 페이지 위쪽
+    private var contentH = 0f
+    var zoom = 1f; private set
+    private var sx = 0f
+    private var sy = 0f
+    private val minZoom = 0.5f
+    private val maxZoom = 5f
+
+    private fun pageW(i: Int) = fitW * pw[i] / maxPw
+    private fun pageH(i: Int) = pageW(i) * ph[i] / pw[i]
+    private fun contentW() = (fitW + 2 * marginBase) * zoom
+    private fun offsetX() = max(0f, (width - contentW()) / 2)
+
+    /** 화면 좌표의 페이지 사각형 */
+    private fun pageRect(i: Int, out: RectF): RectF {
+        val l = offsetX() + (marginBase + (fitW - pageW(i)) / 2) * zoom - sx
+        val t = tops[i] * zoom - sy
+        out.set(l, t, l + pageW(i) * zoom, t + pageH(i) * zoom)
+        return out
+    }
+
+    private fun relayout() {
+        if (pw.isEmpty() || width == 0) return
+        fitW = max(200 * dp, width - 2 * marginBase)
+        tops = FloatArray(pw.size)
+        var y = gapBase
+        for (i in pw.indices) { tops[i] = y; y += pageH(i) + gapBase }
+        contentH = y + height * 0.4f / max(zoom, 0.01f)
+        clampScroll()
+    }
+
+    private fun clampScroll() {
+        sx = sx.coerceIn(0f, max(0f, contentW() - width))
+        sy = sy.coerceIn(0f, max(0f, contentH * zoom - height))
+    }
+
+    // ---------- 렌더 스레드와 비트맵 캐시 ----------
+    private val renderThread = HandlerThread("doc-render").apply { start() }
+    private val renderHandler = Handler(renderThread.looper)
+    private val main = Handler(Looper.getMainLooper())
+    private class PageBmp(val bmp: Bitmap, val width: Int)
+    private val cache = HashMap<Int, PageBmp>()
+    private val pending = HashSet<Int>()
+    private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val budget = 96L * 1024 * 1024
+
+    fun load(r: DocRenderer, book: InkBook, startPage: Int, startZoom: Float) {
+        unload()
+        renderer = r
+        ink = book
+        pw = FloatArray(r.pageCount) { r.pageWidth(it) }
+        ph = FloatArray(r.pageCount) { r.pageHeight(it) }
+        maxPw = pw.maxOrNull() ?: 1f
+        zoom = startZoom.coerceIn(minZoom, maxZoom)
+        sx = 0f; sy = 0f
+        undo.clear(); redo.clear()
+        pendingStart = startPage
+        if (width > 0) applyStart()
+        listener?.onHistoryChanged(false, false)
+        invalidate()
+    }
+
+    private var pendingStart = -1
+    private fun applyStart() {
+        relayout()
+        if (pendingStart in tops.indices) { sy = tops[pendingStart] * zoom - 8 * dp; clampScroll() }
+        pendingStart = -1
+        reportPage(force = true)
+    }
+
+    /** 렌더 스레드에서 문서를 닫는다 */
+    fun unload() {
+        generation++
+        val r = renderer
+        renderer = null
+        cache.values.forEach { it.bmp.recycle() }
+        cache.clear(); pending.clear()
+        if (r != null) renderHandler.post { r.close() }
+        pw = FloatArray(0); ph = FloatArray(0); tops = FloatArray(0)
+        active = null
+        invalidate()
+    }
+
+    fun release() {
+        unload()
+        renderThread.quitSafely()
+    }
+
+    private fun neededWidth(i: Int): Int {
+        val w = pageW(i) * zoom
+        // 256px 단위로 올려 작은 확대 변화마다 다시 그리지 않게 한다. 최대 2560px
+        return min(2560, (ceil(w / 256f) * 256).toInt()).coerceAtLeast(256)
+    }
+
+    private fun requestRender(i: Int) {
+        val r = renderer ?: return
+        if (i in pending) return
+        val need = neededWidth(i)
+        val have = cache[i]?.width ?: 0
+        if (have >= need * 0.85f && have <= need * 2.2f) return
+        pending += i
+        val gen = generation
+        renderHandler.post {
+            if (gen != generation) return@post
+            val res = runCatching { r.render(i, need) }
+            main.post {
+                pending -= i
+                if (gen != generation) { res.getOrNull()?.recycle(); return@post }
+                res.onSuccess { bmp ->
+                    cache.put(i, PageBmp(bmp, need))?.bmp?.recycle()
+                    trimCache()
+                    invalidate()
+                }.onFailure { listener?.onRenderError(it.message ?: "페이지를 그리지 못했습니다") }
+            }
+        }
+    }
+
+    private fun trimCache() {
+        var total = cache.values.sumOf { it.bmp.allocationByteCount.toLong() }
+        if (total <= budget) return
+        val (a, b) = visibleRange()
+        val mid = (a + b) / 2
+        for (i in cache.keys.sortedByDescending { abs(it - mid) }) {
+            if (total <= budget || i in a..b) break
+            cache.remove(i)?.let { total -= it.bmp.allocationByteCount; it.bmp.recycle() }
+        }
+    }
+
+    private fun visibleRange(): Pair<Int, Int> {
+        if (tops.isEmpty()) return 0 to -1
+        val top = sy / zoom; val bottom = (sy + height) / zoom
+        var a = tops.size - 1
+        for (i in tops.indices) if (tops[i] + pageH(i) >= top) { a = i; break }
+        var b = a
+        for (i in a until tops.size) { if (tops[i] > bottom) break; b = i }
+        return a to b
+    }
+
+    // ---------- 그리기 ----------
+    private val tmp = RectF()
+    private val paperPaint = Paint().apply { color = Color.WHITE }
+    private val shadowPaint = Paint().apply { color = 0x22000000 }
+    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+    }
+    private var settling = false
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        if (pw.isEmpty()) return
+        val ratio = if (contentH > 0) sy / (contentH * zoom) else 0f
+        relayout()
+        if (pendingStart >= 0) applyStart() else { sy = ratio * contentH * zoom; clampScroll() }
+    }
+
+    override fun onDraw(c: Canvas) {
+        c.drawColor(0xFFD9E1EA.toInt())
+        if (pw.isEmpty()) return
+        val (a, b) = visibleRange()
+        for (i in a..b) {
+            val r = pageRect(i, tmp)
+            c.drawRect(r.left + 1 * dp, r.top + 2 * dp, r.right + 1 * dp, r.bottom + 2 * dp, shadowPaint)
+            val pb = cache[i]
+            if (pb != null) c.drawBitmap(pb.bmp, null, r, bmpPaint) else c.drawRect(r, paperPaint)
+            drawInk(c, i, r)
+        }
+        // 화면에 보이는 쪽과 바로 앞뒤 쪽을 그려 둔다(제스처 중에는 확대 화질 갱신을 미룬다)
+        if (!gesturing && !settling) {
+            for (i in max(0, a - 1)..min(pw.size - 1, b + 1)) requestRender(i)
+        } else {
+            for (i in a..b) if (cache[i] == null) requestRender(i)
+        }
+    }
+
+    private fun drawInk(c: Canvas, i: Int, r: RectF) {
+        val list = ink.pages[i]
+        val live = active?.takeIf { it.page == i }?.stroke
+        if (list.isNullOrEmpty() && live == null) return
+        val k = r.width() / pw[i]
+        c.save()
+        c.clipRect(r)
+        c.translate(r.left, r.top)
+        c.scale(k, k)
+        list?.forEach { it.draw(c, inkPaint) }
+        live?.draw(c, inkPaint)
+        c.restore()
+    }
+
+    // ---------- 현재 쪽 ----------
+    private var lastPage = -1
+    val page get() = max(0, lastPage)
+
+    private fun reportPage(force: Boolean = false) {
+        if (tops.isEmpty()) return
+        val mid = (sy + height / 3f) / zoom
+        var cur = 0
+        for (i in tops.indices) { if (tops[i] <= mid) cur = i else break }
+        if (cur != lastPage || force) { lastPage = cur; listener?.onPageChanged(cur, tops.size) }
+    }
+
+    private fun scrollByPx(dx: Float, dy: Float) {
+        sx += dx; sy += dy
+        clampScroll()
+        reportPage()
+        invalidate()
+    }
+
+    fun goToPage(i: Int) {
+        if (i !in tops.indices) return
+        sy = tops[i] * zoom - 8 * dp
+        clampScroll(); reportPage(); invalidate()
+    }
+
+    // ---------- 확대 ----------
+    fun setZoom(z: Float, fx: Float = width / 2f, fy: Float = height / 2f) {
+        val nz = z.coerceIn(minZoom, maxZoom)
+        if (abs(nz - zoom) < 0.001f || tops.isEmpty()) return
+        val oldOx = offsetX()
+        val cx = (sx + fx - oldOx) / zoom
+        val cy = (sy + fy) / zoom
+        zoom = nz
+        relayout()
+        sx = cx * zoom - fx + offsetX()
+        sy = cy * zoom - fy
+        clampScroll()
+        reportPage()
+        invalidate()
+        listener?.onViewChanged()
+    }
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            if (mode != Mode.MULTI) return true
+            setZoom(zoom * d.scaleFactor, d.focusX, d.focusY)
+            return true
+        }
+    }).apply { isQuickScaleEnabled = false }
+
+    // ---------- 입력 ----------
+    private class Active(val page: Int, val pointerId: Int, val stroke: Stroke?, val erased: MutableList<Stroke>?, val finger: Boolean, val t0: Long)
+    private var active: Active? = null
+    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT }
+    private var mode = Mode.NONE
+    private var gesturing = false
+    private var lastX = 0f
+    private var lastY = 0f
+    private var focusX = 0f
+    private var focusY = 0f
+    private var velocity: VelocityTracker? = null
+    private val scroller = OverScroller(context)
+
+    private fun isFinger(e: MotionEvent, idx: Int) = e.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER
+    private fun isPen(e: MotionEvent, idx: Int) =
+        e.getToolType(idx) == MotionEvent.TOOL_TYPE_STYLUS || e.getToolType(idx) == MotionEvent.TOOL_TYPE_ERASER
+
+    private fun canDraw(e: MotionEvent, idx: Int): Boolean {
+        if (tool == "hand") return false
+        if (isPen(e, idx)) return true
+        if (e.getToolType(idx) == MotionEvent.TOOL_TYPE_MOUSE) return true
+        return !penSeen
+    }
+
+    private fun pageAt(x: Float, y: Float): Int {
+        val (a, b) = visibleRange()
+        for (i in a..b) if (pageRect(i, tmp).contains(x, y)) return i
+        return -1
+    }
+
+    private fun toDoc(i: Int, x: Float, y: Float): FloatArray {
+        val r = pageRect(i, tmp)
+        val s = pw[i] / r.width()
+        return floatArrayOf((x - r.left) * s, (y - r.top) * s)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (pw.isEmpty()) return false
+        scaleDetector.onTouchEvent(e)
+        val idx = e.actionIndex
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scroller.forceFinished(true)
+                if (isPen(e, 0) && !penSeen) penSeen = true
+                velocity?.recycle(); velocity = VelocityTracker.obtain()
+                velocity?.addMovement(e)
+                lastX = e.x; lastY = e.y
+                if (isFinger(e, 0) && e.getTouchMajor(0) > palmPx) { mode = Mode.WAIT; return true }
+                if (canDraw(e, 0)) {
+                    val p = pageAt(e.x, e.y)
+                    if (p >= 0) { startDraw(e, p); return true }
+                }
+                mode = Mode.PAN; gesturing = true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (mode == Mode.DRAW && active?.finger == false) return true // 펜으로 쓰는 중 손가락은 무시
+                if (isFinger(e, idx) && e.getTouchMajor(idx) > palmPx && mode == Mode.DRAW) return true
+                if (mode == Mode.DRAW) cancelDraw()
+                mode = Mode.MULTI; gesturing = true
+                computeFocus(e, -1)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                velocity?.addMovement(e)
+                when (mode) {
+                    Mode.DRAW -> moveDraw(e)
+                    Mode.PAN -> { scrollByPx(lastX - e.x, lastY - e.y); lastX = e.x; lastY = e.y }
+                    Mode.MULTI -> {
+                        val ox = focusX; val oy = focusY
+                        computeFocus(e, -1)
+                        scrollByPx(ox - focusX, oy - focusY)
+                    }
+                    else -> {}
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (mode == Mode.MULTI) {
+                    computeFocus(e, idx)
+                    if (e.pointerCount - 1 < 2) mode = Mode.WAIT // 남은 손가락으로 필기되지 않도록
+                } else if (mode == Mode.DRAW && active?.pointerId == e.getPointerId(idx)) {
+                    commitDraw(); mode = Mode.WAIT
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                when (mode) {
+                    Mode.DRAW -> commitDraw()
+                    Mode.PAN -> fling()
+                    else -> {}
+                }
+                endGesture()
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (mode == Mode.DRAW) cancelDraw()
+                endGesture()
+            }
+        }
+        return true
+    }
+
+    private fun endGesture() {
+        mode = Mode.NONE
+        gesturing = false
+        velocity?.recycle(); velocity = null
+        listener?.onViewChanged()
+        invalidate()
+    }
+
+    private fun computeFocus(e: MotionEvent, skip: Int) {
+        var x = 0f; var y = 0f; var n = 0
+        for (i in 0 until e.pointerCount) { if (i == skip) continue; x += e.getX(i); y += e.getY(i); n++ }
+        if (n > 0) { focusX = x / n; focusY = y / n }
+    }
+
+    private fun fling() {
+        val v = velocity ?: return
+        v.computeCurrentVelocity(1000)
+        val vx = -v.xVelocity; val vy = -v.yVelocity
+        if (abs(vx) < 50 && abs(vy) < 50) return
+        scroller.fling(sx.toInt(), sy.toInt(), vx.toInt(), vy.toInt(),
+            0, max(0f, contentW() - width).toInt(), 0, max(0f, contentH * zoom - height).toInt())
+        settling = true
+        postInvalidateOnAnimation()
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            sx = scroller.currX.toFloat(); sy = scroller.currY.toFloat()
+            clampScroll(); reportPage()
+            postInvalidateOnAnimation()
+        } else if (settling) {
+            settling = false
+            listener?.onViewChanged()
+            invalidate()
+        }
+    }
+
+    // ---------- 필기 ----------
+    private fun startDraw(e: MotionEvent, p: Int) {
+        val (x, y) = toDoc(p, e.x, e.y).let { it[0] to it[1] }
+        val finger = !isPen(e, 0)
+        if (tool == "eraser") {
+            active = Active(p, e.getPointerId(0), null, ArrayList(), finger, e.eventTime)
+            eraseAt(p, x, y)
+        } else {
+            val pr = isPen(e, 0) && e.pressure > 0
+            val s = Stroke(tool, toolColor, toolWidth, pr)
+            s.add(x, y, if (pr) e.pressure.coerceIn(0f, 1f) else 0.5f)
+            active = Active(p, e.getPointerId(0), s, null, finger, e.eventTime)
+        }
+        mode = Mode.DRAW
+        invalidate()
+    }
+
+    private fun moveDraw(e: MotionEvent) {
+        val a = active ?: return
+        val pi = e.findPointerIndex(a.pointerId)
+        if (pi < 0) return
+        val r = pageRect(a.page, tmp)
+        val s = pw[a.page] / r.width()
+        val minD = 0.6f * s
+        fun addPt(px: Float, py: Float, pr: Float) {
+            val x = (px - r.left) * s; val y = (py - r.top) * s
+            val st = a.stroke
+            if (st != null) {
+                if (abs(x - st.lastX()) + abs(y - st.lastY()) < minD) return
+                st.add(x, y, if (st.pressure) pr.coerceIn(0f, 1f) else 0.5f)
+            } else eraseAt(a.page, x, y)
+        }
+        for (h in 0 until e.historySize) addPt(e.getHistoricalX(pi, h), e.getHistoricalY(pi, h), e.getHistoricalPressure(pi, h))
+        addPt(e.getX(pi), e.getY(pi), e.getPressure(pi))
+        invalidate()
+    }
+
+    private fun eraseAt(page: Int, x: Float, y: Float) {
+        val a = active ?: return
+        val r = max(6f, toolWidth) * dp * (pw[page] / pageRect(page, tmp).width())
+        val list = ink.pages[page] ?: return
+        val it = list.iterator()
+        var changed = false
+        while (it.hasNext()) { val s = it.next(); if (s.hits(x, y, r)) { a.erased?.add(s); it.remove(); changed = true } }
+        if (changed) invalidate()
+    }
+
+    private fun commitDraw() {
+        val a = active ?: return
+        active = null
+        if (a.erased != null) {
+            if (a.erased.isNotEmpty()) push(Action(a.page, emptyList(), a.erased.toList()))
+        } else if (a.stroke != null) {
+            ink.list(a.page) += a.stroke
+            push(Action(a.page, listOf(a.stroke), emptyList()))
+        }
+        invalidate()
+    }
+
+    private fun cancelDraw() {
+        val a = active ?: return
+        active = null
+        if (!a.erased.isNullOrEmpty()) ink.list(a.page).addAll(a.erased)
+        invalidate()
+    }
+
+    // ---------- 실행 취소 ----------
+    private class Action(val page: Int, val add: List<Stroke>, val remove: List<Stroke>)
+    private val undo = ArrayList<Action>()
+    private val redo = ArrayList<Action>()
+
+    private fun push(a: Action) {
+        undo += a
+        if (undo.size > 200) undo.removeAt(0)
+        redo.clear()
+        changed()
+    }
+
+    private fun apply(a: Action, reverse: Boolean) {
+        val l = ink.list(a.page)
+        val add = if (reverse) a.remove else a.add
+        val rem = (if (reverse) a.add else a.remove).toSet()
+        l.removeAll { it in rem }
+        l.addAll(add)
+        // 보이지 않는 쪽이면 그 쪽으로 이동
+        val (v0, v1) = visibleRange()
+        if (a.page !in v0..v1) goToPage(a.page)
+        invalidate()
+    }
+
+    private fun changed() {
+        listener?.onHistoryChanged(undo.isNotEmpty(), redo.isNotEmpty())
+        listener?.onInkChanged()
+    }
+
+    fun undo() { val a = undo.removeLastOrNull() ?: return; apply(a, true); redo += a; changed() }
+    fun redo() { val a = redo.removeLastOrNull() ?: return; apply(a, false); undo += a; changed() }
+
+    fun clearPage(i: Int = page) {
+        val l = ink.pages[i] ?: return
+        if (l.isEmpty()) return
+        val removed = l.toList()
+        l.clear()
+        push(Action(i, emptyList(), removed))
+        invalidate()
+    }
+}

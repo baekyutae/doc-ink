@@ -2,6 +2,7 @@ package kr.docink.app
 
 import android.app.Activity
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -43,6 +44,14 @@ class ReaderActivity : Activity(), DocView.Listener {
     private lateinit var cueSummary: TextView
     private lateinit var cueBar: View
     private lateinit var cueBarBox: FrameLayout
+    private lateinit var topBar: View
+    private lateinit var topLine: View
+    private lateinit var dock: View
+    private lateinit var body: LinearLayout
+    private lateinit var frame: FrameLayout
+    private lateinit var cueBanner: View
+    /** 영역을 다시 그리는 중인 큐(없으면 새 큐) */
+    private var cueEdit: Cue? = null
     private var docPassword: String? = null
     private val busy by lazy { Busy(this) }
     private var exported: java.io.File? = null
@@ -110,6 +119,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         tools.addView(widthRow)
         cueBtn = iconBtn("🎬 큐 진행") { toggleCuePanel() }
         tools.addView(cueBtn)
+        tools.addView(iconBtn("▶ 진행 모드") { startSlide(null) }.apply { setTextColor(ACCENT) })
         tools.addView(divider())
         undoBtn = iconBtn("↶ 취소") { view.undo() }
         redoBtn = iconBtn("↷ 다시") { view.redo() }
@@ -124,9 +134,11 @@ class ReaderActivity : Activity(), DocView.Listener {
             addView(tools)
         }, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(bar)
-        root.addView(View(this).apply { setBackgroundColor(Color.parseColor("#e3e0da")) }, LinearLayout.LayoutParams(-1, 1))
+        topBar = bar
+        topLine = View(this).apply { setBackgroundColor(Color.parseColor("#e3e0da")) }
+        root.addView(topLine, LinearLayout.LayoutParams(-1, 1))
 
-        val frame = FrameLayout(this)
+        frame = FrameLayout(this)
         view = DocView(this).also { it.listener = this }
         frame.addView(view, FrameLayout.LayoutParams(-1, -1))
 
@@ -158,8 +170,14 @@ class ReaderActivity : Activity(), DocView.Listener {
         dock.addView(iconBtn("맞춤") { view.setZoom(1f) })
         dock.addView(iconBtn("＋") { view.setZoom(view.zoom * 1.25f) })
         frame.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, 0, 0, dpi(14f)) })
+        this.dock = dock
 
-        val body = LinearLayout(this)
+        // 큐 만들기 중 위쪽 안내 띠
+        cueBanner = buildCueBanner()
+        cueBanner.visible(false)
+        frame.addView(cueBanner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { setMargins(dpi(8f), dpi(10f), dpi(8f), 0) })
+
+        body = LinearLayout(this)
         body.addView(frame, LinearLayout.LayoutParams(0, -1, 1f))
         panel = buildCuePanel()
         body.addView(panel, LinearLayout.LayoutParams(dpi(300f), -1))
@@ -187,7 +205,7 @@ class ReaderActivity : Activity(), DocView.Listener {
             if (view.tool != "memo" && view.tool != "cue") prevTool = view.tool
             view.tool = k
             applyTool()
-            toast(if (k == "memo") "메모를 붙일 곳을 누르세요" else "큐를 둘 줄(위치)을 누르세요")
+            if (k == "memo") toast("메모를 붙일 곳을 누르세요")
             return
         }
         view.tool = k
@@ -234,6 +252,8 @@ class ReaderActivity : Activity(), DocView.Listener {
                 view.toolWidth = eraserWidths[erW]
             }
         }
+        if (::cueBanner.isInitialized) cueBanner.visible(t == "cue")
+        if (t != "cue") cueEdit = null
         colorRow.visible(colorRow.childCount > 0)
         widthRow.visible(widthRow.childCount > 0)
     }
@@ -258,6 +278,10 @@ class ReaderActivity : Activity(), DocView.Listener {
 
     /** 음량 버튼으로도 쪽을 넘긴다 (위 = 이전, 아래 = 다음) */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (loaded && slideOn) when (keyCode) {
+            android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_PAGE_UP -> { slideGo(slideIdx - 1); return true }
+            android.view.KeyEvent.KEYCODE_VOLUME_DOWN, android.view.KeyEvent.KEYCODE_PAGE_DOWN -> { slideDoneNext(); return true }
+        }
         if (loaded) when (keyCode) {
             android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_PAGE_UP -> { turn(-1); return true }
             android.view.KeyEvent.KEYCODE_VOLUME_DOWN, android.view.KeyEvent.KEYCODE_PAGE_DOWN -> { turn(1); return true }
@@ -369,6 +393,7 @@ class ReaderActivity : Activity(), DocView.Listener {
                     status.visible(false)
                     view.load(rd, book, extrasLoaded ?: Extras(), doc.lastPage.coerceIn(0, maxOf(0, rd.pageCount - 1)), doc.zoom)
                     loaded = true
+                    if (view.cuesMigrated) extrasChanged()
                     refreshCues(); refreshCheck()
                     doc.pages = rd.pageCount
                     Io.pool.execute { store.patchDoc(id) { it.pages = rd.pageCount; it.openedAt = System.currentTimeMillis() } }
@@ -452,12 +477,6 @@ class ReaderActivity : Activity(), DocView.Listener {
                 view.extras.newMemo(page, maxOf(0f, mx), y, text)
                 extrasChanged()
             }
-        } else if (tool == "cue") {
-            askCue(null) { time, title ->
-                view.extras.newCue(page, y, time, title)
-                extrasChanged(); refreshCues()
-                if (!panel.isShown) toggleCuePanel()
-            }
         }
     }
 
@@ -528,10 +547,17 @@ class ReaderActivity : Activity(), DocView.Listener {
         cueList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         inner.addView(android.widget.ScrollView(context).apply { addView(cueList) }, LinearLayout.LayoutParams(-1, 0, 1f))
         inner.addView(TextView(context).apply {
-            text = "+ 큐 추가 (문서에서 위치 누르기)"; textSize = 15f; gravity = Gravity.CENTER; setTextColor(ACCENT)
+            text = "+ 큐 추가 (네모로 영역 그리기)"; textSize = 15f; gravity = Gravity.CENTER; setTextColor(ACCENT)
             setPadding(0, dpi(12f), 0, dpi(12f))
-            setOnClickListener { setTool("cue") }
+            setOnClickListener { startCueDraw(null) }
         })
+        inner.addView(TextView(context).apply {
+            text = "▶ 진행 모드 (전체 화면)"; textSize = 16f; gravity = Gravity.CENTER; setTextColor(ACCENT)
+            setTypeface(typeface, Typeface.BOLD)
+            background = rounded(Color.parseColor("#e6eefc"), dp(12f))
+            setPadding(0, dpi(13f), 0, dpi(13f))
+            setOnClickListener { startSlide(null) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dpi(12f), 0, dpi(12f), dpi(8f)) })
         inner.addView(TextView(context).apply {
             text = "✓ 완료하고 다음 큐로"; textSize = 17f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
             setTypeface(typeface, Typeface.BOLD)
@@ -572,29 +598,31 @@ class ReaderActivity : Activity(), DocView.Listener {
             cueList.addView(TextView(this).apply {
                 textSize = 14f; setTextColor(Color.parseColor("#77736b")); setLineSpacing(0f, 1.4f)
                 setPadding(dpi(16f), dpi(16f), dpi(16f), dpi(16f))
-                text = "행사 순서를 큐로 만들어 두면, 진행하면서 하나씩 체크할 수 있습니다.\n\n아래 ‘+ 큐 추가’를 누른 뒤 문서에서 그 순서가 적힌 줄을 누르세요."
+                text = "행사 순서를 큐로 만들어 두면, 진행 모드에서 한 화면에 하나씩 크게 보며 넘길 수 있습니다.\n\n" +
+                    "‘+ 큐 추가’를 누른 뒤 문서에서 그 순서에 해당하는 부분을 손가락으로 끌어 네모로 감싸세요. " +
+                    "쪽 전체를 하나의 큐로 만들 수도 있습니다.\n\n큐 없이 ‘▶ 진행 모드’를 누르면 쪽마다 큐를 만들어 줍니다."
             })
         }
-        for (q in ex.cues) cueList.addView(cueRow(q, q === cur))
+        ex.cues.forEachIndexed { k, q -> cueList.addView(cueRow(q, k + 1, q === cur)) }
+        if (slideOn) refreshSlide()
     }
 
-    private fun cueRow(q: Cue, now: Boolean): View = LinearLayout(this).apply {
+    private fun cueRow(q: Cue, no: Int, now: Boolean): View = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dpi(if (now) 12f else 16f), dpi(10f), dpi(12f), dpi(10f))
-        if (now) background = android.graphics.drawable.LayerDrawable(arrayOf(
-            android.graphics.drawable.ColorDrawable(Color.parseColor("#eef4ff")),
-        ))
+        if (now) setBackgroundColor(Color.parseColor("#eef4ff"))
         if (now) addView(View(context).apply { setBackgroundColor(ACCENT) }, LinearLayout.LayoutParams(dpi(4f), dpi(36f)).apply { rightMargin = dpi(8f) })
         val box = TextView(context).apply {
-            gravity = Gravity.CENTER; textSize = 14f; setTextColor(Color.WHITE)
-            text = if (q.done) "✓" else ""
+            gravity = Gravity.CENTER; textSize = 13f
+            setTextColor(if (q.done) Color.WHITE else if (now) ACCENT else Color.parseColor("#77736b"))
+            text = if (q.done) "✓" else "$no"
             background = if (q.done) rounded(Color.parseColor("#1d9a45"), dp(6f))
                 else rounded(Color.WHITE, dp(6f), dpi(2f), if (now) ACCENT else Color.parseColor("#c9c5bd"))
             setOnClickListener { q.done = !q.done; extrasChanged(); refreshCues() }
         }
         addView(box, LinearLayout.LayoutParams(dpi(30f), dpi(30f)).apply { rightMargin = dpi(10f) })
         val done = q.done
-        addView(TextView(context).apply {
+        if (q.time.isNotEmpty()) addView(TextView(context).apply {
             text = q.time; textSize = 13f
             setTextColor(if (now) ACCENT else Color.parseColor("#77736b"))
             if (now) setTypeface(typeface, Typeface.BOLD)
@@ -614,11 +642,15 @@ class ReaderActivity : Activity(), DocView.Listener {
     override fun onCueTap(c: Cue) = cueMenu(c)
 
     private fun cueMenu(q: Cue) {
-        choose(listOf(q.time, q.title).filter { it.isNotEmpty() }.joinToString(" "),
-            listOf("done" to if (q.done) "완료 취소" else "완료로 표시", "edit" to "고치기", "del" to "삭제")) { k ->
+        val no = view.extras.cues.indexOf(q) + 1
+        choose("$no. " + listOf(q.time, q.title).filter { it.isNotEmpty() }.joinToString(" "),
+            listOf("done" to if (q.done) "완료 취소" else "완료로 표시", "edit" to "시각·내용 고치기",
+                "region" to "영역 다시 그리기", "slide" to "▶ 이 큐부터 진행 모드", "del" to "삭제")) { k ->
             when (k) {
                 "done" -> { q.done = !q.done; extrasChanged(); refreshCues() }
-                "edit" -> askCue(q) { t, title -> q.time = t; q.title = title; extrasChanged(); refreshCues() }
+                "edit" -> askCue(q, null, null, null) { t, title -> q.time = t; q.title = title; extrasChanged(); refreshCues() }
+                "region" -> { view.scrollToDoc(q.page, q.y); startCueDraw(q) }
+                "slide" -> startSlide(q)
                 "del" -> confirm("이 큐를 지울까요?", "삭제") { view.extras.cues.remove(q); extrasChanged(); refreshCues() }
             }
         }
@@ -634,25 +666,328 @@ class ReaderActivity : Activity(), DocView.Listener {
         ex.currentCue()?.let { view.scrollToDoc(it.page, it.y) }
     }
 
-    /** 큐 입력 창: 시각(선택) + 내용 */
-    private fun askCue(q: Cue?, onOk: (String, String) -> Unit) {
+    // ----- 큐 만들기: 손가락으로 네모 그리기 -----
+    private lateinit var cueBannerText: TextView
+
+    private fun buildCueBanner(): View = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = rounded(0xF7FFFFFF.toInt(), dp(14f), 1, Color.parseColor("#b9cdf3"))
+        elevation = dp(4f)
+        setPadding(dpi(14f), dpi(4f), dpi(4f), dpi(4f))
+        cueBannerText = TextView(context).apply {
+            textSize = 14f; setTextColor(Color.parseColor("#1b1b1b")); setLineSpacing(0f, 1.2f)
+        }
+        addView(cueBannerText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8f) })
+        addView(iconBtn("쪽 전체") { wholePageCue() }.apply {
+            setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD); background = rounded(ACCENT, dp(10f))
+        }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(4f) })
+        addView(iconBtn("취소") { cancelCueTool() })
+    }
+
+    /** 큐 도구를 켠다. edit 가 있으면 그 큐의 영역만 다시 그린다 */
+    private fun startCueDraw(edit: Cue?) {
+        if (!loaded) return
+        setTool("cue")
+        cueEdit = edit
+        cueBannerText.text = (if (edit == null) "큐로 만들 부분을 손가락으로 끌어 네모로 감싸세요"
+            else "‘${edit.title}’ 큐의 새 영역을 네모로 감싸세요") + "\n두 손가락으로 이동·확대할 수 있습니다"
+    }
+
+    private fun cancelCueTool() {
+        cueEdit = null
+        if (view.tool == "cue") { view.tool = prevTool; applyTool() }
+    }
+
+    private fun wholePageCue() {
+        val p = view.page
+        if (p < view.pageCount()) onBoxDrawn(p, view.pageSizeOf(p))
+    }
+
+    override fun onBoxDrawn(page: Int, r: RectF) {
+        val edit = cueEdit?.takeIf { it in view.extras.cues }
+        val preview = view.cropRegion(page, r)
+        askCue(edit, preview, "${page + 1}쪽", onRedraw = {}) { time, title ->
+            if (edit != null) {
+                edit.page = page; edit.setRegion(r); edit.time = time; edit.title = title
+                view.extras.sortCues()
+            } else view.extras.newCue(page, r, time, title)
+            cueEdit = null
+            view.tool = prevTool; applyTool()
+            extrasChanged(); refreshCues()
+            if (!panel.isShown && !slideOn) toggleCuePanel()
+        }
+    }
+
+    /**
+     * 큐 입력 창: 고른 영역 미리보기 + 시각(선택) + 내용.
+     * onRedraw 가 있으면 ‘다시 그리기’ 버튼을 두고, 취소하면 큐 도구를 끈다.
+     */
+    private fun askCue(q: Cue?, preview: android.graphics.Bitmap?, fallbackTitle: String?, onRedraw: (() -> Unit)?, onOk: (String, String) -> Unit) {
         val time = android.widget.EditText(this).apply {
             hint = "시각 (예: 11:00, 비워도 됨)"; setSingleLine(); textSize = 17f; setText(q?.time ?: "")
             inputType = android.text.InputType.TYPE_CLASS_DATETIME or android.text.InputType.TYPE_DATETIME_VARIATION_TIME
         }
-        val title = android.widget.EditText(this).apply { hint = "내용 (예: 개회 선언)"; setSingleLine(); textSize = 17f; setText(q?.title ?: "") }
+        val title = android.widget.EditText(this).apply {
+            hint = if (fallbackTitle != null) "내용 (예: 개회 선언, 비우면 ‘$fallbackTitle’)" else "내용 (예: 개회 선언)"
+            setSingleLine(); textSize = 17f; setText(q?.title ?: "")
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dpi(20f), dpi(8f), dpi(20f), 0)
+            if (preview != null) addView(android.widget.ImageView(context).apply {
+                setImageBitmap(preview); adjustViewBounds = true
+                maxHeight = dpi(220f); scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                background = rounded(Color.WHITE, dp(4f), dpi(2f), ACCENT)
+                setPadding(dpi(2f), dpi(2f), dpi(2f), dpi(2f))
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(8f) })
             addView(time); addView(title)
         }
-        val d = android.app.AlertDialog.Builder(this).setTitle(if (q == null) "큐 추가" else "큐 고치기").setView(box)
+        val b = android.app.AlertDialog.Builder(this)
+            .setTitle(if (onRedraw != null) (if (q == null) "이 부분을 큐로 만들까요?" else "큐 영역 바꾸기") else "큐 고치기")
+            .setView(box)
             .setPositiveButton("확인") { _, _ ->
-                val t = title.text.toString().trim()
+                val t = title.text.toString().trim().ifEmpty { fallbackTitle ?: "" }
                 if (t.isNotEmpty()) onOk(time.text.toString().trim().take(20), t.take(200))
+                else toast("내용을 적어 주세요")
             }
-            .setNegativeButton("취소", null).create()
-        d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
-        d.show(); (if (q == null) time else title).requestFocus()
+        if (onRedraw != null) {
+            b.setNeutralButton("다시 그리기") { _, _ -> onRedraw() }
+            b.setNegativeButton("취소") { _, _ -> cancelCueTool() }
+        } else b.setNegativeButton("취소", null)
+        val d = b.create()
+        if (onRedraw == null) d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        d.show()
+        (if (q == null) time else title).requestFocus()
+    }
+
+    // ----- 진행 모드(슬라이드): 지금 큐 영역을 화면 가득 -----
+    private var slideOn = false
+    private var slideIdx = 0
+    private var slideBackZoom = 1f
+    private val slideViews = ArrayList<View>()
+    private lateinit var sNow: TextView
+    private lateinit var sTitle: TextView
+    private lateinit var sNext: TextView
+    private lateinit var sCount: TextView
+    private lateinit var sTool: TextView
+    private lateinit var sBar: View
+    private lateinit var sBarBox: FrameLayout
+    private var sList: LinearLayout? = null
+    private var sListScroll: android.widget.ScrollView? = null
+
+    private fun startSlide(from: Cue?) {
+        if (!loaded || slideOn) return
+        val ex = view.extras
+        if (ex.cues.isEmpty()) {
+            confirm("아직 큐가 없습니다.\n\n모든 쪽(${view.pageCount()}쪽)을 한 쪽씩 큐로 만들어 진행할까요?\n" +
+                "(원하는 부분만 큐로 만들려면 ‘🎬 큐 진행’ → ‘+ 큐 추가’)", "쪽마다 큐 만들기") {
+                for (p in 0 until view.pageCount()) ex.newCue(p, view.pageSizeOf(p), "", "${p + 1}쪽")
+                extrasChanged(); refreshCues(); startSlide(null)
+            }
+            return
+        }
+        cancelCueTool()
+        if (view.tool == "memo") { view.tool = prevTool; applyTool() }
+        slideBackZoom = view.zoom
+        slideOn = true
+        slideIdx = ex.cues.indexOf(from ?: ex.currentCue() ?: ex.cues[0]).coerceAtLeast(0)
+        topBar.visible(false); topLine.visible(false); dock.visible(false); panel.visible(false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        view.showCues = false
+        view.tool = "hand"; applyTool()
+        buildSlideUi()
+        slideGo(slideIdx)
+    }
+
+    private fun exitSlide() {
+        if (!slideOn) return
+        slideOn = false
+        val q = view.slideCue
+        view.slideCue = null
+        view.showCues = true
+        removeSlideUi()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        topBar.visible(true); topLine.visible(true); dock.visible(true)
+        panel.visible(getSharedPreferences("tools", MODE_PRIVATE).getBoolean("cueOpen", false))
+        view.tool = getSharedPreferences("tools", MODE_PRIVATE).getString("tool", "pen") ?: "pen"
+        applyTool()
+        view.post {
+            view.setZoom(slideBackZoom)
+            if (q != null) view.scrollToDoc(q.page, q.y)
+        }
+        refreshCues()
+    }
+
+    private fun removeSlideUi() {
+        for (v in slideViews) (v.parent as? android.view.ViewGroup)?.removeView(v)
+        slideViews.clear()
+        sList = null; sListScroll = null
+        body.orientation = LinearLayout.HORIZONTAL
+        frame.layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+    }
+
+    private fun slideBtn(label: String, primary: Boolean, onClick: () -> Unit) = TextView(this).apply {
+        text = label; textSize = if (primary) 18f else 16f; gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        setTypeface(typeface, if (primary) Typeface.BOLD else Typeface.NORMAL)
+        background = rounded(if (primary) ACCENT else Color.parseColor("#33363d"), dp(12f))
+        minHeight = dpi(56f); setPadding(dpi(14f), 0, dpi(14f), 0)
+        setOnClickListener { onClick() }
+    }
+
+    /** 세로 화면이면 아래 패널, 가로 화면이면 오른쪽 패널(목록 포함) */
+    private fun buildSlideUi() {
+        removeSlideUi()
+        val dm = resources.displayMetrics
+        val portrait = dm.heightPixels > dm.widthPixels
+
+        // 위쪽 떠 있는 막대: 끝내기 · 큐 n/N · 펜/이동
+        val top = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(0xE61b1d22.toInt(), dp(14f))
+            elevation = dp(4f)
+            setPadding(dpi(4f), dpi(2f), dpi(4f), dpi(2f))
+        }
+        fun topBtn(label: String, onClick: () -> Unit) = iconBtn(label, onClick).apply { setTextColor(Color.WHITE) }
+        top.addView(topBtn("✕ 끝내기") { exitSlide() })
+        sCount = topBtn("") { slideGo(slideIdx) }.apply { setTypeface(typeface, Typeface.BOLD) }
+        top.addView(sCount)
+        sTool = topBtn("") {
+            view.tool = if (view.tool == "pen") "hand" else "pen"
+            applyTool(); refreshSlideTool()
+        }
+        top.addView(sTool)
+        frame.addView(top, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dpi(10f), dpi(10f), 0, 0) })
+        slideViews += top
+
+        // 진행 패널
+        val p = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#17191e"))
+            setPadding(dpi(18f), dpi(14f), dpi(18f), dpi(14f))
+        }
+        sNow = TextView(this).apply { textSize = 13f; setTextColor(Color.parseColor("#8fb4ff")); setTypeface(typeface, Typeface.BOLD) }
+        p.addView(sNow)
+        sTitle = TextView(this).apply {
+            textSize = if (portrait) 22f else 24f; setTextColor(Color.WHITE); setTypeface(typeface, Typeface.BOLD)
+            maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dpi(4f), 0, dpi(4f))
+        }
+        p.addView(sTitle)
+        sNext = TextView(this).apply { textSize = 14f; setTextColor(Color.parseColor("#a3a7b0")); maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        p.addView(sNext)
+        sBarBox = FrameLayout(this).apply { background = rounded(Color.parseColor("#33363d"), dp(3f)) }
+        sBar = View(this).apply { background = rounded(ACCENT, dp(3f)) }
+        sBarBox.addView(sBar, FrameLayout.LayoutParams(0, -1))
+        p.addView(sBarBox, LinearLayout.LayoutParams(-1, dpi(6f)).apply { setMargins(0, dpi(10f), 0, dpi(12f)) })
+
+        if (!portrait) {
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val sc = android.widget.ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = false }
+            p.addView(sc, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dpi(12f) })
+            sList = list; sListScroll = sc
+        }
+
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(slideBtn("◀ 이전", false) { slideGo(slideIdx - 1) }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8f) })
+        if (portrait) row.addView(slideBtn("☰ 목록", false) { slideListDialog() }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8f) })
+        row.addView(slideBtn("✓ 완료·다음 ▶", true) { slideDoneNext() }, LinearLayout.LayoutParams(0, -2, 1f))
+        p.addView(row)
+
+        if (portrait) {
+            body.orientation = LinearLayout.VERTICAL
+            frame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            body.addView(p, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            body.orientation = LinearLayout.HORIZONTAL
+            frame.layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+            body.addView(p, LinearLayout.LayoutParams(dpi(320f), -1))
+        }
+        slideViews += p
+        refreshSlideTool()
+    }
+
+    private fun refreshSlideTool() {
+        if (!slideOn) return
+        sTool.text = if (view.tool == "pen") "✏️ 펜 켜짐" else "✋ 이동"
+        sTool.background = rounded(if (view.tool == "pen") ACCENT else Color.TRANSPARENT, dp(10f))
+    }
+
+    private fun slideGo(i: Int) {
+        val cues = view.extras.cues
+        if (cues.isEmpty()) { exitSlide(); return }
+        slideIdx = i.coerceIn(0, cues.size - 1)
+        view.showRegion(cues[slideIdx])
+        refreshSlide()
+    }
+
+    private fun slideDoneNext() {
+        val cues = view.extras.cues
+        if (cues.isEmpty()) return
+        cues[slideIdx.coerceIn(0, cues.size - 1)].done = true
+        extrasChanged()
+        if (slideIdx < cues.size - 1) slideGo(slideIdx + 1)
+        else { refreshSlide(); toast("마지막 큐까지 마쳤습니다") }
+    }
+
+    private fun slideListDialog() {
+        val cues = view.extras.cues
+        choose("큐 목록", cues.mapIndexed { k, q ->
+            "$k" to ((if (q.done) "✓ " else if (k == slideIdx) "▶ " else "   ") + "${k + 1}. " +
+                listOf(q.time, q.title).filter { it.isNotEmpty() }.joinToString("  "))
+        }) { slideGo(it.toInt()) }
+    }
+
+    private fun cueLine(q: Cue) = listOf(q.time, q.title).filter { it.isNotEmpty() }.joinToString("  ")
+
+    private fun refreshSlide() {
+        if (!slideOn) return
+        val cues = view.extras.cues
+        if (cues.isEmpty()) return
+        val k = slideIdx.coerceIn(0, cues.size - 1)
+        val q = cues[k]
+        sCount.text = "큐 ${k + 1} / ${cues.size}"
+        sNow.text = (if (q.done) "완료 ✓" else "지금") + " · ${k + 1} / ${cues.size} · ${q.page + 1}쪽"
+        sTitle.text = cueLine(q)
+        sTitle.setTextColor(if (q.done) Color.parseColor("#9ad3a8") else Color.WHITE)
+        sNext.text = cues.getOrNull(k + 1)?.let { "다음 ▸ " + cueLine(it) } ?: "다음 ▸ 없음 (마지막 큐)"
+        val done = cues.count { it.done }
+        sBarBox.post {
+            sBar.layoutParams = sBar.layoutParams.apply { width = sBarBox.width * done / cues.size }
+            sBar.requestLayout()
+        }
+        val list = sList ?: return
+        list.removeAllViews()
+        var curRow: View? = null
+        cues.forEachIndexed { n, c ->
+            val now = n == k
+            val r = TextView(this).apply {
+                text = (if (c.done) "✓  " else "${n + 1}.  ") + cueLine(c)
+                textSize = 15f; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                setTextColor(when { now -> Color.WHITE; c.done -> Color.parseColor("#6f747d"); else -> Color.parseColor("#c9ccd2") })
+                if (now) { setTypeface(typeface, Typeface.BOLD); background = rounded(Color.parseColor("#2a3550"), dp(8f)) }
+                setPadding(dpi(10f), dpi(9f), dpi(10f), dpi(9f))
+                setOnClickListener { slideGo(n) }
+            }
+            list.addView(r)
+            if (now) curRow = r
+        }
+        curRow?.let { r -> sListScroll?.post { sListScroll?.smoothScrollTo(0, (r.top - dpi(60f)).coerceAtLeast(0)) } }
+    }
+
+    override fun onConfigurationChanged(c: android.content.res.Configuration) {
+        super.onConfigurationChanged(c)
+        if (slideOn) { buildSlideUi(); refreshSlide() }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            slideOn -> exitSlide()
+            loaded && view.tool == "cue" -> cancelCueTool()
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
+        }
     }
 
     // ---------------- DocView 알림 ----------------
@@ -677,6 +1012,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         viewDirty = true
         scheduleSave(2000)
     }
+
+    override fun onHint(msg: String) = toast(msg)
 
     override fun onRenderError(msg: String) {
         toast("쪽을 그리지 못했습니다: $msg")

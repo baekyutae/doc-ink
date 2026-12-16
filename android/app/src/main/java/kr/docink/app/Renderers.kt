@@ -21,6 +21,8 @@ interface DocRenderer {
     fun pageHeight(i: Int): Float
     /** 폭 widthPx 로 그린 불투명(흰 바탕) 비트맵 */
     fun render(i: Int, widthPx: Int): Bitmap
+    /** 페이지 i 의 영역 r(문서 단위)만 폭 widthPx 로 선명하게 그린 비트맵 */
+    fun renderRegion(i: Int, r: android.graphics.RectF, widthPx: Int): Bitmap
     /** 문서 단위 1 이 PDF 포인트(1/72인치)로 얼마인지. 한글 = 96dpi 화소, PDF = 포인트 */
     val pointsPerUnit: Float
     fun close()
@@ -75,6 +77,17 @@ class HwpDocRenderer(bytes: ByteArray, password: String?) : DocRenderer {
         return bmp
     }
 
+    override fun renderRegion(i: Int, r: android.graphics.RectF, widthPx: Int): Bitmap {
+        check(handle != 0L) { "문서가 닫혔습니다" }
+        val dims = IntArray(2)
+        val px = HwpNative.renderRegion(handle, i, floatArrayOf(r.left, r.top, r.width(), r.height()), widthPx, dims)
+            ?: throw IOException("영역을 그리지 못했습니다")
+        val bmp = Bitmap.createBitmap(dims[0], dims[1], Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(px))
+        bmp.setHasAlpha(false)
+        return bmp
+    }
+
     override fun close() {
         if (handle != 0L) HwpNative.close(handle)
         handle = 0
@@ -98,6 +111,16 @@ class PdfDocRenderer(file: File) : DocRenderer {
         val bmp = Bitmap.createBitmap(widthPx, h, Bitmap.Config.ARGB_8888)
         bmp.eraseColor(Color.WHITE)
         pdf.openPage(i).use { p -> p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
+        return bmp
+    }
+
+    override fun renderRegion(i: Int, r: android.graphics.RectF, widthPx: Int): Bitmap {
+        val s = widthPx / r.width()
+        val h = (r.height() * s).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(widthPx, h, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        val m = android.graphics.Matrix().apply { setScale(s, s); postTranslate(-r.left * s, -r.top * s) }
+        pdf.openPage(i).use { p -> p.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
         return bmp
     }
 

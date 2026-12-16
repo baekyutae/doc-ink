@@ -83,6 +83,30 @@ impl Doc {
     }
 
     /// 페이지를 `width` 픽셀 폭으로 흰 바탕에 그린다. 결과: (너비, 높이, 불투명 RGBA, 행 바이트 수)
+    /// 쪽의 일부(문서 단위 x, y, w, h)만 `out_width` 화소 폭으로 그린다. 진행 모드 확대용.
+    /// 쪽 전체를 크게 그리지 않고 512화소 조각 단위로 필요한 부분만 그려 메모리를 아낀다.
+    /// 반환 바이트는 premultiplied RGBA (투명 바탕)
+    pub fn render_region(&self, page: u32, x: f64, y: f64, w: f64, h: f64, out_width: u32) -> Result<(i32, i32, Vec<u8>, usize), String> {
+        use rhwp::renderer::layer_renderer::RasterRenderOptions;
+        use rhwp::renderer::raster_pixels::RasterRegion;
+        use rhwp::renderer::skia::SkiaLayerRenderer;
+        if !(w > 0.0 && h > 0.0) || out_width == 0 {
+            return Err("invalid region".into());
+        }
+        let tree = self
+            .core
+            .build_page_layer_tree_with_profile(page, RenderProfile::Print)
+            .map_err(|e| e.to_string())?;
+        let mut opt = RasterRenderOptions::default();
+        opt.scale = out_width as f64 / w;
+        let px = SkiaLayerRenderer::new()
+            .with_font_paths(fonts())
+            .render_tiled_region_pixels_with_options(&tree, RasterRegion { x, y, width: w, height: h }, opt)
+            .map_err(|e| e.to_string())?
+            .pixels;
+        Ok((px.width, px.height, px.bytes, px.stride))
+    }
+
     pub fn render(&self, page: u32, width: u32) -> Result<(i32, i32, Vec<u8>, usize), String> {
         let px = self
             .core
@@ -215,6 +239,48 @@ mod jni_api {
             },
             None => std::ptr::null_mut(),
         }
+    }
+
+    /// 쪽의 일부만 그린다. rect = [x, y, w, h] (문서 단위)
+    #[no_mangle]
+    pub extern "system" fn Java_kr_docink_app_hwp_HwpNative_renderRegion<'l>(
+        mut env: JNIEnv<'l>,
+        _c: JClass,
+        h: jlong,
+        page: jint,
+        rect: jfloatArray,
+        width: jint,
+        dims: jintArray,
+    ) -> JByteArray<'l> {
+        let rect = unsafe { jni::objects::JFloatArray::from_raw(rect) };
+        let mut r = [0f32; 4];
+        if env.get_float_array_region(&rect, 0, &mut r).is_err() {
+            return JByteArray::default();
+        }
+        let res = guard(&mut env, None, || {
+            let (w, hgt, bytes, stride) = unsafe { doc(h) }.render_region(
+                page as u32, r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64, width.max(1) as u32)?;
+            // 흰 바탕에 얹고(불투명) 행 사이 여백을 없앤다
+            let row = w as usize * 4;
+            let mut out = Vec::with_capacity(row * hgt as usize);
+            for y in 0..hgt as usize {
+                out.extend_from_slice(&bytes[y * stride..y * stride + row]);
+            }
+            for p in out.chunks_exact_mut(4) {
+                let inv = 255 - p[3];
+                p[0] = p[0].saturating_add(inv);
+                p[1] = p[1].saturating_add(inv);
+                p[2] = p[2].saturating_add(inv);
+                p[3] = 255;
+            }
+            Ok(Some((w, hgt, out)))
+        });
+        let Some((w, hgt, packed)) = res else {
+            return JByteArray::default();
+        };
+        let dims = unsafe { jni::objects::JIntArray::from_raw(dims) };
+        let _ = env.set_int_array_region(&dims, 0, &[w, hgt]);
+        env.byte_array_from_slice(&packed).unwrap_or_default()
     }
 
     /// 페이지를 그려 ARGB_8888 비트맵에 바로 복사할 수 있는 RGBA 바이트(행 패딩 제거)로 돌려준다.

@@ -43,7 +43,10 @@ class Memo(
     }
 }
 
-/** 행사 진행 순서(큐). 문서의 그 쪽·높이에 묶인다 */
+/**
+ * 행사 진행 순서(큐) = 슬라이드 한 장.
+ * 그 쪽 안의 네모 영역(문서 단위)에 묶인다. w·h 가 0 이면 옛 방식(높이만)으로, 불러올 때 영역으로 바꾼다.
+ */
 class Cue(
     val id: String,
     var page: Int,
@@ -51,16 +54,25 @@ class Cue(
     var time: String,
     var title: String,
     var done: Boolean = false,
+    var x: Float = 0f,
+    var w: Float = 0f,
+    var h: Float = 0f,
 ) {
+    fun hasRegion() = w > 0f && h > 0f
+    fun region(out: RectF): RectF = out.apply { set(x, y, x + w, y + h) }
+    fun setRegion(r: RectF) { x = r.left; y = r.top; w = r.width(); h = r.height() }
+
     fun toJson(): JSONObject = JSONObject().put("id", id).put("page", page).put("y", y.toDouble())
+        .put("x", x.toDouble()).put("w", w.toDouble()).put("h", h.toDouble())
         .put("time", time).put("title", title).put("done", done)
 
     companion object {
         fun fromJson(o: JSONObject): Cue? {
             val title = o.optString("title").takeIf { it.isNotEmpty() } ?: return null
-            val y = o.optDouble("y", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
-            return Cue(o.optString("id").ifEmpty { newId() }, o.optInt("page"), y,
-                o.optString("time").take(20), title.take(200), o.optBoolean("done"))
+            fun f(k: String) = o.optDouble(k, 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+            return Cue(o.optString("id").ifEmpty { newId() }, o.optInt("page"), f("y"),
+                o.optString("time").take(20), title.take(200), o.optBoolean("done"),
+                f("x"), maxOf(0f, f("w")), maxOf(0f, f("h")))
         }
     }
 }
@@ -74,9 +86,25 @@ class Extras {
     val cues = ArrayList<Cue>()
 
     fun newMemo(page: Int, x: Float, y: Float, text: String) = Memo(newId(), page, x, y, text).also { memos += it }
-    fun newCue(page: Int, y: Float, time: String, title: String) = Cue(newId(), page, y, time, title).also { cues += it; sortCues() }
+    fun newCue(page: Int, r: RectF, time: String, title: String) =
+        Cue(newId(), page, r.top, time, title, x = r.left, w = r.width(), h = r.height()).also { cues += it; sortCues() }
 
-    fun sortCues() = cues.sortWith(compareBy({ it.page }, { it.y }))
+    /** 옛 큐(높이만 있음)를 ‘그 높이 ~ 같은 쪽 다음 큐(또는 쪽 끝)’ 영역으로 바꾼다. 바뀐 게 있으면 true */
+    fun migrateCues(pageW: (Int) -> Float, pageH: (Int) -> Float, pages: Int): Boolean {
+        var changed = false
+        sortCues()
+        for ((k, q) in cues.withIndex()) {
+            if (q.hasRegion() || q.page !in 0 until pages) continue
+            val next = cues.drop(k + 1).firstOrNull { it.page == q.page && it.y > q.y + 1 }
+            val top = (q.y - 6f).coerceAtLeast(0f)
+            val bottom = next?.y ?: pageH(q.page)
+            q.x = 0f; q.y = top; q.w = pageW(q.page); q.h = (bottom - top).coerceAtLeast(40f)
+            changed = true
+        }
+        return changed
+    }
+
+    fun sortCues() = cues.sortWith(compareBy({ it.page }, { it.y }, { it.x }))
     /** 아직 안 한 첫 큐 = 지금 할 큐 */
     fun currentCue(): Cue? = cues.firstOrNull { !it.done }
 
@@ -179,26 +207,38 @@ class ExtrasPainter {
         c.restore()
     }
 
-    /** 쪽 왼쪽 여백의 큐 깃발. 반환: 깃발 사각형 */
-    fun cueBounds(cue: Cue, u: Float, out: RectF): RectF {
+    private val dash = android.graphics.DashPathEffect(floatArrayOf(6f, 4f), 0f)
+
+    /** 큐 번호표(영역 왼쪽 위). 누르는 자리 */
+    fun cueBadge(cue: Cue, no: Int, u: Float, out: RectF): RectF {
         text.textSize = 11f * u
-        val label = cueLabel(cue)
-        val w = text.measureText(label) + 14f * u
-        return out.apply { set(4f * u, cue.y - 9f * u, 4f * u + w, cue.y + 9f * u) }
+        val w = text.measureText(cueLabel(cue, no)) + 14f * u
+        val left = cue.x.coerceAtLeast(0f)
+        val top = cue.y - 20f * u
+        return out.apply { set(left, maxOf(0f, top), left + w, maxOf(0f, top) + 18f * u) }
     }
 
-    private fun cueLabel(c: Cue) = if (c.time.isNotEmpty()) "▶ ${c.time}" else "▶ 큐"
+    private fun cueLabel(c: Cue, no: Int) = if (c.time.isNotEmpty()) "$no  ${c.time}" else "$no"
 
-    fun drawCue(c: Canvas, cue: Cue, current: Boolean, u: Float) {
-        cueBounds(cue, u, r)
-        fill.color = when {
+    /** 큐 영역 테두리 + 번호표 */
+    fun drawCue(c: Canvas, cue: Cue, no: Int, current: Boolean, u: Float) {
+        val col = when {
             current -> BLUE
             cue.done -> 0xFFB5B1A8.toInt()
-            else -> 0xFFE8853F.toInt()
+            else -> 0xFF5B8DEF.toInt()
         }
-        c.drawRoundRect(r, 9f * u, 9f * u, fill)
+        cue.region(r)
+        if (current) { fill.color = 0x142F6FDE; c.drawRect(r, fill) }
+        line.color = col
+        line.strokeWidth = (if (current) 2.4f else 1.3f) * u
+        line.pathEffect = if (current) null else dash
+        c.drawRect(r, line)
+        line.pathEffect = null
+        cueBadge(cue, no, u, r)
+        fill.color = col
+        c.drawRoundRect(r, 4f * u, 4f * u, fill)
         text.textSize = 11f * u; text.color = Color.WHITE
-        c.drawText(cueLabel(cue), r.left + 7f * u, cue.y + 4f * u, text)
+        c.drawText(cueLabel(cue, no), r.left + 7f * u, r.top + 13f * u, text)
     }
 
     /** PDF 내보내기용: 그 쪽의 메모만 그린다 */

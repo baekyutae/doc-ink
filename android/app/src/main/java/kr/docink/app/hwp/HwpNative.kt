@@ -20,4 +20,7 @@ object HwpNative {
 
     /** RGBA(premultiplied) 픽셀. dims 에 [너비, 높이] 를 쓴다 */
     @JvmStatic external fun render(handle: Long, page: Int, width: Int, dims: IntArray): ByteArray?
+
+    /** 영역 [x,y,w,h](문서 단위)를 폭 width 로 그린 불투명 RGBA. dims 에 [너비, 높이] */
+    @JvmStatic external fun renderRegion(handle: Long, page: Int, rect: FloatArray, width: Int, dims: IntArray): ByteArray?
 }

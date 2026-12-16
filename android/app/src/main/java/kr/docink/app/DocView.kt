@@ -40,6 +40,10 @@ class DocView(context: Context) : View(context) {
         /** 메모를 눌렀을 때. fold = 접기 영역을 눌렀는지 */
         fun onMemoTap(m: Memo, fold: Boolean) {}
         fun onCueTap(c: Cue) {}
+        /** 큐 도구로 네모를 다 그렸을 때 (문서 단위) */
+        fun onBoxDrawn(page: Int, r: RectF) {}
+        /** 오류가 아닌 안내 문구 */
+        fun onHint(msg: String) {}
         /** 메모를 옮기는 등 메모·큐가 바뀌었을 때 */
         fun onExtrasChanged() {}
     }
@@ -62,6 +66,8 @@ class DocView(context: Context) : View(context) {
     private var maxPw = 1f
     var ink = InkBook(); private set
     var extras = Extras(); private set
+    /** 불러올 때 옛 큐를 영역으로 바꿨는지(저장 필요) */
+    var cuesMigrated = false; private set
     private val painter = ExtrasPainter()
     private var generation = 0
 
@@ -75,7 +81,7 @@ class DocView(context: Context) : View(context) {
     private var sx = 0f
     private var sy = 0f
     private val minZoom = 0.5f
-    private val maxZoom = 5f
+    private val maxZoom get() = if (slideCue != null) 8f else 5f
 
     private fun pageW(i: Int) = fitW * pw[i] / maxPw
     private fun pageH(i: Int) = pageW(i) * ph[i] / pw[i]
@@ -101,8 +107,11 @@ class DocView(context: Context) : View(context) {
     }
 
     private fun clampScroll() {
-        sx = sx.coerceIn(0f, max(0f, contentW() - width))
-        sy = sy.coerceIn(0f, max(0f, contentH * zoom - height))
+        // 진행 모드에서는 가장자리 영역도 가운데에 올 수 있게 여유를 둔다
+        val slackX = if (slideCue != null) width / 2f else 0f
+        val slackY = if (slideCue != null) height / 2f else 0f
+        sx = sx.coerceIn(-slackX, max(0f, contentW() - width) + slackX)
+        sy = sy.coerceIn(-slackY, max(0f, contentH * zoom - height) + slackY)
     }
 
     // ---------- 렌더 스레드와 비트맵 캐시 ----------
@@ -122,6 +131,7 @@ class DocView(context: Context) : View(context) {
         extras = ex
         pw = FloatArray(r.pageCount) { r.pageWidth(it) }
         ph = FloatArray(r.pageCount) { r.pageHeight(it) }
+        cuesMigrated = ex.migrateCues({ pw[it] }, { ph[it] }, r.pageCount)
         maxPw = pw.maxOrNull() ?: 1f
         zoom = startZoom.coerceIn(minZoom, maxZoom)
         sx = 0f; sy = 0f
@@ -147,6 +157,7 @@ class DocView(context: Context) : View(context) {
         renderer = null
         cache.values.forEach { it.bmp.recycle() }
         cache.clear(); pending.clear()
+        slideBmp?.recycle(); slideBmp = null; slideKey = ""
         if (r != null) renderHandler.post { r.close() }
         pw = FloatArray(0); ph = FloatArray(0); tops = FloatArray(0)
         active = null
@@ -222,6 +233,8 @@ class DocView(context: Context) : View(context) {
         val ratio = if (contentH > 0) sy / (contentH * zoom) else 0f
         relayout()
         if (pendingStart >= 0) applyStart() else { sy = ratio * contentH * zoom; clampScroll() }
+        // 진행 모드: 화면 크기(회전·패널)가 바뀌면 큐 영역을 다시 꽉 채운다
+        slideCue?.let { q -> post { if (slideCue === q) showRegion(q) } }
     }
 
     override fun onDraw(c: Canvas) {
@@ -233,15 +246,133 @@ class DocView(context: Context) : View(context) {
             c.drawRect(r.left + 1 * dp, r.top + 2 * dp, r.right + 1 * dp, r.bottom + 2 * dp, shadowPaint)
             val pb = cache[i]
             if (pb != null) c.drawBitmap(pb.bmp, null, r, bmpPaint) else c.drawRect(r, paperPaint)
+            val sb = slideBmp
+            val sc = slideCue
+            if (sb != null && sc != null && sc.page == i && slideKey.startsWith(slidePrefix(sc))) {
+                c.drawBitmap(sb, null, docToScreen(i, sc.region(RectF()), ovr), bmpPaint)
+            }
             drawInk(c, i, r)
         }
+        drawOverlay(c)
         // 화면에 보이는 쪽과 바로 앞뒤 쪽을 그려 둔다(제스처 중에는 확대 화질 갱신을 미룬다)
         if (!gesturing && !settling) {
             for (i in max(0, a - 1)..min(pw.size - 1, b + 1)) requestRender(i)
+            requestSlide()
         } else {
             for (i in a..b) if (cache[i] == null) requestRender(i)
         }
     }
+
+    // ---------- 큐 만들기·슬라이드 표시 ----------
+    /** 문서 위에 큐 테두리를 보일지 */
+    var showCues = true
+    /** 진행 모드에서 지금 보여 주는 큐. 그 영역 밖을 어둡게 한다 */
+    var slideCue: Cue? = null
+        set(v) { field = v; if (v == null) clampScroll(); invalidate() }
+
+    // 진행 모드에서 지금 큐 영역만 화면 해상도로 따로 그린 그림(쪽 그림 2560px 한계를 넘는 선명함)
+    private var slideBmp: Bitmap? = null
+    private var slideKey = ""
+    private var slidePending = ""
+
+    private fun slidePrefix(q: Cue) = "${q.id}|${q.x},${q.y},${q.w},${q.h}|"
+
+    private fun requestSlide() {
+        val q = slideCue ?: return
+        val r = renderer ?: return
+        if (q.page !in pw.indices || !q.hasRegion()) return
+        val sw = docToScreen(q.page, q.region(RectF()), RectF()).width()
+        // 너비·높이 모두 2400px 안쪽(메모리 상한)
+        val cap = min(2400f, 2400f * q.w / q.h)
+        val need = min(cap.toInt(), (ceil(sw / 128f) * 128).toInt()).coerceAtLeast(128)
+        // 쪽 그림만으로 충분히 선명하면 따로 그리지 않는다
+        val pb = cache[q.page]
+        if (pb != null && pb.bmp.width / pw[q.page] * q.w >= sw * 0.95f) return
+        val key = slidePrefix(q) + need
+        if (key == slideKey || key == slidePending) return
+        slidePending = key
+        val gen = generation
+        val rect = q.region(RectF())
+        renderHandler.post {
+            if (gen != generation) return@post
+            val res = runCatching { r.renderRegion(q.page, rect, need) }
+            main.post {
+                if (slidePending == key) slidePending = ""
+                val bmp = res.getOrNull() ?: return@post
+                if (gen != generation || slideCue?.id != q.id) { bmp.recycle(); return@post }
+                slideBmp?.recycle()
+                slideBmp = bmp; slideKey = key
+                invalidate()
+            }
+        }
+    }
+    private val dimPaint = Paint().apply { color = 0xB3000000.toInt() }
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0xFF2F6FDE.toInt() }
+    private val boxFill = Paint().apply { color = 0x332F6FDE }
+    private val ovr = RectF()
+
+    private fun docToScreen(p: Int, d: RectF, out: RectF): RectF {
+        val r = pageRect(p, RectF())
+        val k = r.width() / pw[p]
+        return out.apply { set(r.left + d.left * k, r.top + d.top * k, r.left + d.right * k, r.top + d.bottom * k) }
+    }
+
+    private fun dimOutside(c: Canvas, hole: RectF) {
+        c.drawRect(0f, 0f, width.toFloat(), hole.top, dimPaint)
+        c.drawRect(0f, hole.bottom, width.toFloat(), height.toFloat(), dimPaint)
+        c.drawRect(0f, hole.top, hole.left, hole.bottom, dimPaint)
+        c.drawRect(hole.right, hole.top, width.toFloat(), hole.bottom, dimPaint)
+    }
+
+    private fun drawOverlay(c: Canvas) {
+        val sc = slideCue
+        if (sc != null && sc.page in pw.indices) {
+            docToScreen(sc.page, sc.region(RectF()), ovr)
+            dimOutside(c, ovr)
+        }
+        if (tool == "cue") {
+            // 큐 만들기 중: 화면을 살짝 어둡게 하고 그리는 네모를 또렷하게
+            if (boxPage >= 0) {
+                docToScreen(boxPage, box, ovr)
+                dimPaint.alpha = 90; dimOutside(c, ovr); dimPaint.alpha = 0xB3
+                c.drawRect(ovr, boxFill)
+                boxPaint.strokeWidth = 3f * dp
+                c.drawRect(ovr, boxPaint)
+            } else {
+                dimPaint.alpha = 50; c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint); dimPaint.alpha = 0xB3
+            }
+        }
+    }
+
+    /** 진행 모드: 그 큐 영역이 화면을 꽉 채우게 확대·이동 */
+    fun showRegion(q: Cue, padPx: Float = 12 * dp) {
+        if (q.page !in tops.indices || width == 0) return
+        val k1 = pageW(q.page) / pw[q.page] // 확대 1배에서 문서 단위당 화면 화소
+        slideCue = q
+        val z = min((width - 2 * padPx) / (q.w * k1), (height - 2 * padPx) / (q.h * k1)).coerceIn(minZoom, 8f)
+        zoom = z
+        relayout()
+        val left = offsetX() + (marginBase + (fitW - pageW(q.page)) / 2) * zoom
+        sx = left + (q.x + q.w / 2) * k1 * zoom - width / 2f
+        sy = (tops[q.page] + (q.y + q.h / 2) * k1) * zoom - height / 2f
+        clampScroll()
+        reportPage(); invalidate()
+        listener?.onViewChanged()
+    }
+
+    /** 미리보기용: 캐시된 쪽 그림에서 그 영역을 잘라 온다 */
+    fun cropRegion(p: Int, d: RectF): Bitmap? {
+        val pb = cache[p] ?: return null
+        val s = pb.bmp.width / pw[p]
+        val l = (d.left * s).toInt().coerceIn(0, pb.bmp.width - 1)
+        val t = (d.top * s).toInt().coerceIn(0, pb.bmp.height - 1)
+        val w = (d.width() * s).toInt().coerceIn(1, pb.bmp.width - l)
+        val h = (d.height() * s).toInt().coerceIn(1, pb.bmp.height - t)
+        return runCatching { Bitmap.createBitmap(pb.bmp, l, t, w, h) }.getOrNull()
+    }
+
+    fun pageCount() = pw.size
+    fun pageSizeOf(p: Int) = RectF(0f, 0f, pw[p], ph[p])
 
     private fun drawInk(c: Canvas, i: Int, r: RectF) {
         val list = ink.pages[i]
@@ -259,9 +390,9 @@ class DocView(context: Context) : View(context) {
             c.drawCircle(eraserX, eraserY, max(6f, toolWidth) * dp / k, eraserPaint)
         }
         val u = ExtrasPainter.unit(pw[i], ph[i])
-        if (extras.cues.isNotEmpty()) {
-            val cur = extras.currentCue()
-            for (q in extras.cues) if (q.page == i) painter.drawCue(c, q, q === cur, u)
+        if (extras.cues.isNotEmpty() && showCues) {
+            val cur = slideCue ?: extras.currentCue()
+            extras.cues.forEachIndexed { n, q -> if (q.page == i) painter.drawCue(c, q, n + 1, q === cur, u) }
         }
         for (m in extras.memos) if (m.page == i) painter.drawMemo(c, m, u)
         c.restore()
@@ -323,7 +454,10 @@ class DocView(context: Context) : View(context) {
         val added = ArrayList<Stroke>()
     }
     private var active: Active? = null
-    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT, EXTRA, PLACE, MEMO_SCALE }
+    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT, EXTRA, PLACE, MEMO_SCALE, BOX }
+    /** 큐 도구로 그리는 중인 네모(문서 단위) */
+    private val box = RectF()
+    private var boxPage = -1
     private var pinchDist0 = 1f
     private var memoScale0 = 1f
     private fun dist(e: MotionEvent): Float =
@@ -351,10 +485,10 @@ class DocView(context: Context) : View(context) {
             painter.memoBounds(m, u, hitRect).inset(-grow, -grow)
             if (hitRect.contains(d[0], d[1])) { tapMemo = m; break }
         }
-        if (tapMemo == null) for (q in extras.cues) {
-            if (q.page != p) continue
-            painter.cueBounds(q, u, hitRect).inset(-grow, -grow)
-            if (hitRect.contains(d[0], d[1])) { tapCue = q; break }
+        if (tapMemo == null && showCues) extras.cues.forEachIndexed { n, q ->
+            if (tapCue != null || q.page != p) return@forEachIndexed
+            painter.cueBadge(q, n + 1, u, hitRect).inset(-grow, -grow)
+            if (hitRect.contains(d[0], d[1])) tapCue = q
         }
         if (tapMemo == null && tapCue == null) return false
         tapPage = p; tapDoc = d; dragging = false
@@ -418,8 +552,13 @@ class DocView(context: Context) : View(context) {
                 downX = e.x; downY = e.y
                 val hp = pageAt(e.x, e.y)
                 if (hp >= 0 && hitExtra(hp, e.x, e.y)) { mode = Mode.EXTRA; return true }
-                if (hp >= 0 && (tool == "memo" || tool == "cue")) {
+                if (hp >= 0 && tool == "memo") {
                     tapPage = hp; tapDoc = toDoc(hp, e.x, e.y); mode = Mode.PLACE; return true
+                }
+                if (hp >= 0 && tool == "cue") {
+                    tapPage = hp; tapDoc = toDoc(hp, e.x, e.y)
+                    box.set(tapDoc[0], tapDoc[1], tapDoc[0], tapDoc[1]); boxPage = hp
+                    mode = Mode.BOX; invalidate(); return true
                 }
                 if (canDraw(e, 0)) {
                     val p = pageAt(e.x, e.y)
@@ -431,6 +570,7 @@ class DocView(context: Context) : View(context) {
                 if (mode == Mode.DRAW && active?.finger == false) return true // 펜으로 쓰는 중 손가락은 무시
                 if (isFinger(e, idx) && e.getTouchMajor(idx) > palmPx && mode == Mode.DRAW) return true
                 if (mode == Mode.DRAW) cancelDraw()
+                if (mode == Mode.BOX) { boxPage = -1; invalidate() }
                 // 메모 위에 손가락을 대고 두 번째 손가락을 놓으면 그 메모의 크기를 바꾼다
                 val m = tapMemo
                 if (mode == Mode.EXTRA && m != null && !m.collapsed) {
@@ -459,6 +599,12 @@ class DocView(context: Context) : View(context) {
                             m.y = (memoStart[1] + d[1] - tapDoc[1]).coerceIn(0f, ph[tapPage] - 20f)
                             invalidate()
                         } else if (far) { mode = Mode.PAN; gesturing = true; lastX = e.x; lastY = e.y }
+                    }
+                    Mode.BOX -> {
+                        val d = toDoc(boxPage, e.x, e.y)
+                        val x = d[0].coerceIn(0f, pw[boxPage]); val y = d[1].coerceIn(0f, ph[boxPage])
+                        box.set(minOf(tapDoc[0], x), minOf(tapDoc[1], y), maxOf(tapDoc[0], x), maxOf(tapDoc[1], y))
+                        invalidate()
                     }
                     Mode.MEMO_SCALE -> tapMemo?.let { m ->
                         if (e.pointerCount >= 2) {
@@ -499,12 +645,19 @@ class DocView(context: Context) : View(context) {
                         } else if (q != null) listener?.onCueTap(q)
                     }
                     Mode.PLACE -> listener?.onPlace(tool, tapPage, tapDoc[0], tapDoc[1])
+                    Mode.BOX -> {
+                        val p = boxPage; boxPage = -1
+                        val min = 24f * ExtrasPainter.unit(pw[p], ph[p])
+                        if (box.width() >= min && box.height() >= min) listener?.onBoxDrawn(p, RectF(box))
+                        else listener?.onHint("손가락을 누른 채 끌어서 네모를 그려 주세요")
+                    }
                     Mode.PAN -> fling()
                     else -> {}
                 }
                 endGesture()
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (mode == Mode.BOX) boxPage = -1
                 if (mode == Mode.MEMO_SCALE) listener?.onExtrasChanged()
                 if (mode == Mode.DRAW) cancelDraw()
                 endGesture()

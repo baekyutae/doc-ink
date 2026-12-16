@@ -33,18 +33,33 @@ tap_text "📝 메모"; sleep 1
 adb shell input tap 1500 700; sleep 2
 adb shell input text "BGM%sfade%sout%shere"; sleep 1
 tap_text "확인"; sleep 2
-# 큐 두 개 만들고 하나 완료
+# 큐 두 개 만들기: 하나는 손가락으로 네모를 끌어서, 하나는 ‘쪽 전체’로
 tap_text "🎬 큐 진행"; sleep 2
-for y in 500 900; do
-  tap_text "+ 큐 추가"; sleep 1
-  adb shell input tap 900 $y; sleep 2
-  adb shell input text "11:0$((y/500))"; adb shell input keyevent KEYCODE_TAB
-  adb shell input text "cue$y"; sleep 1
-  tap_text "확인"; sleep 2
-done
+tap_text "+ 큐 추가"; sleep 1
+adb exec-out screencap -p > smoke/3a-cue-banner.png
+adb shell input swipe 700 400 1400 700 800; sleep 2
+adb exec-out screencap -p > smoke/3a-cue-dialog.png
+adb shell input text "11:00"; adb shell input keyevent KEYCODE_TAB
+adb shell input text "opening"; sleep 1
+tap_text "확인"; sleep 2
+tap_text "+ 큐 추가"; sleep 1
+tap_text "쪽 전체"; sleep 2
+adb shell input text "11:05"; sleep 1
+tap_text "확인"; sleep 2
 tap_text "✓ 완료하고 다음 큐로"; sleep 2
 tap_text "✓ 확인"; sleep 1
 adb exec-out screencap -p > smoke/3b-extras.png
+# 진행 모드: 가로 → 다음 큐 → 세로 → 끝내기
+tap_text "▶ 진행 모드"; sleep 5
+adb exec-out screencap -p > smoke/3c-slide.png
+tap_text "✓ 완료·다음"; sleep 4
+adb exec-out screencap -p > smoke/3d-slide-next.png
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1; sleep 5
+adb exec-out screencap -p > smoke/3e-slide-rotated.png
+adb shell settings put system user_rotation 0; sleep 4
+tap_text "✕ 끝내기"; sleep 3
+adb exec-out screencap -p > smoke/3f-after-slide.png
 tap_text "PDF 내보내기"; sleep 2
 adb exec-out screencap -p > smoke/4-export-menu.png
 tap_text "전체 쪽 → 보내기"; sleep 8

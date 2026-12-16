@@ -55,5 +55,12 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:windowSoftInputMode="adjustNothing" />
+
+        <!-- 내보낸 PDF 를 카카오톡 등으로 보낼 때만 쓰는 읽기 전용 제공자 -->
+        <provider
+            android:name=".ShareProvider"
+            android:authorities="kr.docink.app.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

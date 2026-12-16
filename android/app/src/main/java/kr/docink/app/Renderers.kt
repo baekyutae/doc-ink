@@ -21,6 +21,8 @@ interface DocRenderer {
     fun pageHeight(i: Int): Float
     /** 폭 widthPx 로 그린 불투명(흰 바탕) 비트맵 */
     fun render(i: Int, widthPx: Int): Bitmap
+    /** 문서 단위 1 이 PDF 포인트(1/72인치)로 얼마인지. 한글 = 96dpi 화소, PDF = 포인트 */
+    val pointsPerUnit: Float
     fun close()
 }
 
@@ -52,6 +54,7 @@ object Renderers {
 }
 
 class HwpDocRenderer(bytes: ByteArray, password: String?) : DocRenderer {
+    override val pointsPerUnit = 0.75f
     private var handle: Long = HwpNative.open(bytes, password)
     override val pageCount: Int = HwpNative.pageCount(handle)
     private val sizes: List<FloatArray> = (0 until pageCount).map {
@@ -79,6 +82,7 @@ class HwpDocRenderer(bytes: ByteArray, password: String?) : DocRenderer {
 }
 
 class PdfDocRenderer(file: File) : DocRenderer {
+    override val pointsPerUnit = 1f
     private val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     private val pdf = PdfRenderer(fd)
     override val pageCount: Int = pdf.pageCount

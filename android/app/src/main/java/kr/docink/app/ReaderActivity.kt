@@ -33,6 +33,9 @@ class ReaderActivity : Activity(), DocView.Listener {
     private lateinit var widthRow: LinearLayout
 
     private var loaded = false
+    private var docPassword: String? = null
+    private val busy by lazy { Busy(this) }
+    private var exported: java.io.File? = null
     private var inkDirty = false
     private var viewDirty = false
     private var closed = false
@@ -46,7 +49,10 @@ class ReaderActivity : Activity(), DocView.Listener {
     private var penColor = 0; private var hlColor = 0
     private var penW = 1; private var hlW = 1; private var erW = 1
 
-    companion object { private const val ACCENT = 0xFF2F6FDE.toInt() }
+    companion object {
+        private const val ACCENT = 0xFF2F6FDE.toInt()
+        private const val REQ_SAVE_PDF = 11
+    }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -99,6 +105,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         tools.addView(iconBtn("쪽 지우기") {
             confirm("${view.page + 1}쪽의 필기를 모두 지웁니다. (‘취소’로 되돌릴 수 있습니다)", "지우기") { view.clearPage() }
         })
+        tools.addView(divider())
+        tools.addView(iconBtn("PDF 내보내기") { exportMenu() }.apply { setTextColor(ACCENT) })
         bar.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false; isFillViewport = true
             addView(tools)
@@ -238,6 +246,82 @@ class ReaderActivity : Activity(), DocView.Listener {
         }
     }
 
+    // ---------------- PDF 내보내기 ----------------
+    private fun exportMenu() {
+        if (!loaded) return
+        val inked = view.ink.pages.filter { it.value.isNotEmpty() }.keys.sorted()
+        val items = mutableListOf("all:share" to "전체 쪽 → 보내기 (카카오톡 등)", "all:save" to "전체 쪽 → 파일로 저장")
+        if (inked.isNotEmpty() && inked.size < doc.pages) {
+            items += "ink:share" to "필기한 쪽만(${inked.size}쪽) → 보내기"
+            items += "ink:save" to "필기한 쪽만(${inked.size}쪽) → 파일로 저장"
+        }
+        choose("필기를 합친 PDF 만들기", items) { k ->
+            val inkOnly = k.startsWith("ink")
+            exportPdf(if (inkOnly) inked else (0 until doc.pages).toList(), inkOnly, k.endsWith("share"))
+        }
+    }
+
+    private fun exportPdf(pages: List<Int>, inkOnly: Boolean, share: Boolean) {
+        save()
+        // 필기는 화면 스레드에서만 바뀌므로 지금 상태를 글로 떠서 작업 스레드에 넘긴다
+        val inkJson = view.ink.toJson().toString()
+        val name = PdfExport.fileName(doc.name, inkOnly)
+        val type = doc.type; val src = store.sourceFile(doc.id); val pw = docPassword
+        busy.show("PDF 만드는 중…")
+        Thread {
+            val r = runCatching {
+                val dir = PdfExport.dir(this)
+                dir.listFiles()?.forEach { it.delete() } // 지난번에 만든 파일 정리
+                val out = java.io.File(dir, name)
+                val rd = Renderers.open(this, type, src, pw)
+                try {
+                    PdfExport.write(rd, InkBook.fromJson(JSONObject(inkJson)), pages, out) { n, total ->
+                        main.post { busy.show("PDF 만드는 중… $n / $total 쪽") }
+                    }
+                } finally { rd.close() }
+                out
+            }
+            main.post {
+                busy.hide()
+                r.onFailure { toast("PDF를 만들지 못했습니다: ${it.message}") }
+                r.onSuccess { f ->
+                    exported = f
+                    if (share) sharePdf(f) else {
+                        startActivityForResult(
+                            android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT)
+                                .addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                                .setType("application/pdf").putExtra(android.content.Intent.EXTRA_TITLE, f.name),
+                            REQ_SAVE_PDF
+                        )
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun sharePdf(f: java.io.File) {
+        val uri = ShareProvider.uriFor(f)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+            .setType("application/pdf")
+            .putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            .putExtra(android.content.Intent.EXTRA_SUBJECT, f.name)
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        send.clipData = android.content.ClipData.newRawUri(f.name, uri)
+        startActivity(android.content.Intent.createChooser(send, "PDF 보내기"))
+    }
+
+    @Deprecated("framework")
+    override fun onActivityResult(req: Int, res: Int, data: android.content.Intent?) {
+        super.onActivityResult(req, res, data)
+        if (req != REQ_SAVE_PDF || res != RESULT_OK) return
+        val uri = data?.data ?: return
+        val f = exported ?: return
+        Io.pool.execute {
+            val r = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { o -> f.inputStream().use { it.copyTo(o) } } }
+            main.post { toast(if (r.isSuccess) "PDF를 저장했습니다" else "저장 실패: ${r.exceptionOrNull()?.message}") }
+        }
+    }
+
     // ---------------- 열기 ----------------
     private fun open(password: String?) {
         status.visible(true); status.text = "문서를 여는 중…"
@@ -251,6 +335,7 @@ class ReaderActivity : Activity(), DocView.Listener {
             main.post {
                 if (closed) { r.getOrNull()?.first?.close(); return@post }
                 r.onSuccess { (rd, book) ->
+                    docPassword = password
                     status.visible(false)
                     view.load(rd, book, doc.lastPage.coerceIn(0, maxOf(0, rd.pageCount - 1)), doc.zoom)
                     loaded = true

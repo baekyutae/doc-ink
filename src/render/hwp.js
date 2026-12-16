@@ -107,6 +107,21 @@ function scopeIds(root, prefix) {
 
 let seq = 0;
 
+export function toJpeg(src, size, width) {
+  const c = document.createElement('canvas');
+  c.width = width;
+  c.height = Math.round((width * size.h) / size.w);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  try {
+    return c.toDataURL('image/jpeg', 0.72);
+  } catch {
+    return '';
+  }
+}
+
 export async function openHwp(bytes, { password, onProgress } = {}) {
   const mod = await setup(onProgress);
   onProgress?.('문서 해석 중');
@@ -138,6 +153,23 @@ export async function openHwp(bytes, { password, onProgress } = {}) {
       svg.removeAttribute('width');
       svg.removeAttribute('height');
       host.replaceChildren(svg);
+    },
+    // 목록에 보여 줄 첫 페이지 미리보기(JPEG data URL)
+    async thumb(width = 320) {
+      const raw = doc.renderPageSvg(0);
+      const frag = DOMPurify.sanitize(raw, { USE_PROFILES: { svg: true, svgFilters: true }, ADD_TAGS: ['use'], RETURN_DOM_FRAGMENT: true });
+      const svg = frag.querySelector('svg');
+      if (!svg) return '';
+      for (const el of svg.querySelectorAll('[font-family]')) el.setAttribute('font-family', mapFamily(el.getAttribute('font-family')));
+      const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' }));
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        return toJpeg(img, sizes[0], width);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
     },
     close() {
       try {

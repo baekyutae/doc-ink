@@ -4,7 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>doc-ink 문서 필기</title>
-  <meta name="claude:search" content="한글(hwp, hwpx)과 PDF 문서를 태블릿 브라우저에서 열어 페이지 위에 손가락이나 펜으로 필기하는 웹앱입니다. 펜, 형광펜, 지우개, 실행 취소, 확대와 축소를 지원하고 필기는 기기 안에 저장됩니다. 노트 필기 앱이나 PDF 주석 도구와 비슷한 모습입니다." />
+  <meta name="claude:search" content="한글(hwp, hwpx)과 PDF 문서를 태블릿 브라우저에 모아 두고 페이지 위에 손가락이나 펜으로 필기하는 웹앱입니다. 문서를 폴더로 정리하고 검색하며, 펜, 형광펜, 지우개, 실행 취소, 확대와 축소, 마지막 쪽 이어 보기, 백업 파일 저장을 지원합니다. 노트 필기 앱이나 PDF 주석 도구와 비슷한 모습입니다." />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
   <meta name="theme-color" content="#10223a" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,17 +19,29 @@
     <header class="hero">
       <div class="wrap">
         <h1>doc-ink</h1>
-        <p>받은 한글·PDF 문서를 열고 바로 필기하세요. 문서와 필기는 이 기기 안에만 저장됩니다.</p>
+        <p>받은 한글·PDF 문서를 모아 두고, 언제든 이어서 필기하세요. 문서와 필기는 이 기기 안에만 저장됩니다.</p>
         <label class="open">
-          <input id="file" type="file" accept=".hwp,.hwpx,.pdf,application/pdf,application/x-hwp,application/haansofthwp,application/vnd.hancom.hwpx" />
+          <input id="file" type="file" multiple accept=".hwp,.hwpx,.pdf,application/pdf,application/x-hwp,application/haansofthwp,application/vnd.hancom.hwpx" />
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M6 10l6 6 6-6M4 20h16" /></svg>
-          문서 열기
+          문서 추가
         </label>
-        <p class="hint">hwp · hwpx · pdf · 카카오톡으로 받은 파일은 내 파일 &gt; Download 폴더에 있어요</p>
+        <p class="hint">hwp · hwpx · pdf, 여러 개를 한 번에 고를 수 있어요. 카카오톡으로 받은 파일은 내 파일 &gt; Download 폴더에 있어요.</p>
       </div>
     </header>
     <section class="wrap list">
-      <h2>최근 문서</h2>
+      <div id="folders" class="folders" role="tablist" aria-label="폴더"></div>
+      <div class="filter">
+        <label class="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M20 20l-4.5-4.5" /></svg>
+          <input id="q" type="search" placeholder="문서 이름 검색" autocomplete="off" />
+        </label>
+        <select id="sort" aria-label="정렬">
+          <option value="opened">최근 연 순</option>
+          <option value="inked">최근 필기 순</option>
+          <option value="added">추가한 순</option>
+          <option value="name">이름순</option>
+        </select>
+      </div>
       <p id="warn" class="warn" hidden>이 브라우저에서는 기기 저장을 쓸 수 없어서, 창을 닫으면 문서와 필기가 사라집니다.</p>
       <ul id="docs"></ul>
       <div id="empty" class="empty" hidden>
@@ -36,9 +51,23 @@
           <path d="M60 70c10-14 22-10 30-24l8 5c-9 15-20 12-31 25z" class="pen" />
           <path d="M34 66c6-6 10 4 16-2s8 2 12-2" class="scribble" />
         </svg>
-        <p>아직 연 문서가 없어요. 위의 <b>문서 열기</b>로 시나리오 파일을 골라 보세요.</p>
+        <p id="emptymsg">아직 문서가 없어요. 위의 <b>문서 추가</b>로 시나리오 파일을 골라 보세요.</p>
       </div>
     </section>
+    <footer class="wrap manage">
+      <div>
+        <h2>백업</h2>
+        <p>문서와 필기는 이 기기의 브라우저에만 있어요. 기기를 바꾸거나 브라우저 데이터를 지우기 전에 백업 파일로 저장해 두세요.</p>
+        <p id="usage" class="usage"></p>
+      </div>
+      <div class="manage-btns">
+        <button id="backup" class="btn">전체 백업 저장</button>
+        <label class="btn ghost">
+          <input id="restore" type="file" accept=".json,application/json" />
+          백업 불러오기
+        </label>
+      </div>
+    </footer>
   </main>
 
   <!-- 문서 보기 -->
@@ -82,10 +111,18 @@
   <div id="busy" class="busy" hidden role="status"><div><i class="spin"></i><span id="busymsg"></span></div></div>
   <div id="toast" class="toast" hidden role="alert"></div>
 
+  <dialog id="sheet" class="sheet">
+    <form method="dialog">
+      <h2 id="sheettitle"></h2>
+      <div id="sheetbtns" class="sheetbtns"></div>
+      <button value="" class="ghost cancel">닫기</button>
+    </form>
+  </dialog>
+
   <dialog id="dialog">
     <form method="dialog">
       <p id="dmsg"></p>
-      <input id="dinput" type="password" autocomplete="off" hidden />
+      <input id="dinput" type="text" autocomplete="off" hidden />
       <div class="btns">
         <button value="cancel" class="ghost">취소</button>
         <button value="ok" id="dok">확인</button>

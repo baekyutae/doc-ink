@@ -40,6 +40,16 @@ export async function openPdf(bytes, { onProgress } = {}) {
       await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
       host.replaceChildren(c);
     },
+    async thumb(width = 320) {
+      const page = await pdf.getPage(1);
+      const base = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: width / base.width });
+      const c = document.createElement('canvas');
+      c.width = Math.round(vp.width);
+      c.height = Math.round(vp.height);
+      await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      return c.toDataURL('image/jpeg', 0.72);
+    },
     close() {
       pdf.destroy();
     },

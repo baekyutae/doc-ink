@@ -475,12 +475,12 @@ export function createViewer(scroller, { onPage, onChange, onHistory }) {
   ro.observe(scroller);
 
   return {
-    async load(renderer, kind, saved) {
+    async load(renderer, kind, saved, view = {}) {
       this.unload();
       doc = renderer;
       doc.kind = kind;
       ink = saved || {};
-      zoom = 1;
+      zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, +view.zoom || 1));
       pages = [];
       const frag = document.createDocumentFragment();
       for (let i = 0; i < doc.pageCount; i++) {
@@ -501,7 +501,10 @@ export function createViewer(scroller, { onPage, onChange, onHistory }) {
       for (const p of pages) io.observe(p.el);
       scroller.scrollTop = 0;
       lastPage = -1;
-      onPage?.(0, pages.length);
+      const start = Math.min(Math.max(0, +view.page || 0), pages.length - 1);
+      if (start > 0) scrollToPage(start);
+      onPage?.(start, pages.length);
+      lastPage = start;
       onHistory?.(false, false);
     },
     unload() {
@@ -545,6 +548,9 @@ export function createViewer(scroller, { onPage, onChange, onHistory }) {
     },
     get ink() {
       return ink;
+    },
+    get page() {
+      return Math.max(0, lastPage);
     },
     clearPage(i = lastPage) {
       const list = ink[i] || [];

@@ -19,10 +19,10 @@ adb exec-out screencap -p > smoke/3-ink.png
 tap_text() {
   adb shell uiautomator dump /sdcard/ui.xml >/dev/null && adb pull /sdcard/ui.xml smoke/ui-now.xml >/dev/null
   b=$(python3 - "$1" <<'PY'
-import re,sys
+import re,sys,html
 x=open('smoke/ui-now.xml',encoding='utf-8').read()
 for m in re.finditer(r'text="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x):
-    if m.group(1).startswith(sys.argv[1]):
+    if html.unescape(m.group(1)).startswith(sys.argv[1]):
         a,b,c,d=map(int,m.groups()[1:]);print((a+c)//2,(b+d)//2);break
 PY
 )

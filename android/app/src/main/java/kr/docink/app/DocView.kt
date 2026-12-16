@@ -40,7 +40,7 @@ class DocView(context: Context) : View(context) {
     var listener: Listener? = null
 
     // ---------- 도구 ----------
-    var tool = "pen" // hand | pen | hl | eraser
+    var tool = "pen" // hand | pen | hl | eraser(획 지우개) | cut(부분 지우개)
     var toolColor = Color.parseColor("#1b1b1b")
     var toolWidth = 2.2f // 문서 단위(펜·형광펜), 지우개는 dp
     var penSeen = false
@@ -236,7 +236,7 @@ class DocView(context: Context) : View(context) {
     private fun drawInk(c: Canvas, i: Int, r: RectF) {
         val list = ink.pages[i]
         val live = active?.takeIf { it.page == i }?.stroke
-        if (list.isNullOrEmpty() && live == null) return
+        if (list.isNullOrEmpty() && live == null && active?.takeIf { it.page == i && it.erased != null } == null) return
         val k = r.width() / pw[i]
         c.save()
         c.clipRect(r)
@@ -244,6 +244,11 @@ class DocView(context: Context) : View(context) {
         c.scale(k, k)
         list?.forEach { it.draw(c, inkPaint) }
         live?.draw(c, inkPaint)
+        val a = active
+        if (a != null && a.page == i && a.erased != null) {
+            eraserPaint.strokeWidth = 1.5f * dp / k
+            c.drawCircle(eraserX, eraserY, max(6f, toolWidth) * dp / k, eraserPaint)
+        }
         c.restore()
     }
 
@@ -298,7 +303,10 @@ class DocView(context: Context) : View(context) {
     }).apply { isQuickScaleEnabled = false }
 
     // ---------- 입력 ----------
-    private class Active(val page: Int, val pointerId: Int, val stroke: Stroke?, val erased: MutableList<Stroke>?, val finger: Boolean, val t0: Long)
+    private class Active(val page: Int, val pointerId: Int, val stroke: Stroke?, val erased: MutableList<Stroke>?, val finger: Boolean, val t0: Long) {
+        /** 부분 지우개가 이번 손놀림에서 새로 만든 조각 */
+        val added = ArrayList<Stroke>()
+    }
     private var active: Active? = null
     private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT }
     private var mode = Mode.NONE
@@ -437,7 +445,7 @@ class DocView(context: Context) : View(context) {
     private fun startDraw(e: MotionEvent, p: Int) {
         val (x, y) = toDoc(p, e.x, e.y).let { it[0] to it[1] }
         val finger = !isPen(e, 0)
-        if (tool == "eraser") {
+        if (tool == "eraser" || tool == "cut") {
             active = Active(p, e.getPointerId(0), null, ArrayList(), finger, e.eventTime)
             eraseAt(p, x, y)
         } else {
@@ -470,13 +478,33 @@ class DocView(context: Context) : View(context) {
         invalidate()
     }
 
+    private var eraserX = 0f
+    private var eraserY = 0f
+    private val eraserPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0x99505050.toInt() }
+
     private fun eraseAt(page: Int, x: Float, y: Float) {
         val a = active ?: return
+        eraserX = x; eraserY = y
         val r = max(6f, toolWidth) * dp * (pw[page] / pageRect(page, tmp).width())
         val list = ink.pages[page] ?: return
-        val it = list.iterator()
         var changed = false
-        while (it.hasNext()) { val s = it.next(); if (s.hits(x, y, r)) { a.erased?.add(s); it.remove(); changed = true } }
+        if (tool == "cut") {
+            var i = 0
+            while (i < list.size) {
+                val s = list[i]
+                val pieces = s.cut(x, y, r)
+                if (pieces == null) { i++; continue }
+                list.removeAt(i)
+                // 이번 손놀림에서 만든 조각을 다시 자르면 원본 목록에는 넣지 않는다
+                if (!a.added.remove(s)) a.erased?.add(s)
+                list.addAll(i, pieces); a.added.addAll(pieces)
+                i += pieces.size
+                changed = true
+            }
+        } else {
+            val it = list.iterator()
+            while (it.hasNext()) { val s = it.next(); if (s.hits(x, y, r)) { a.erased?.add(s); it.remove(); changed = true } }
+        }
         if (changed) invalidate()
     }
 
@@ -484,7 +512,7 @@ class DocView(context: Context) : View(context) {
         val a = active ?: return
         active = null
         if (a.erased != null) {
-            if (a.erased.isNotEmpty()) push(Action(a.page, emptyList(), a.erased.toList()))
+            if (a.erased.isNotEmpty() || a.added.isNotEmpty()) push(Action(a.page, a.added.toList(), a.erased.toList()))
         } else if (a.stroke != null) {
             ink.list(a.page) += a.stroke
             push(Action(a.page, listOf(a.stroke), emptyList()))
@@ -495,6 +523,7 @@ class DocView(context: Context) : View(context) {
     private fun cancelDraw() {
         val a = active ?: return
         active = null
+        if (a.added.isNotEmpty()) ink.list(a.page).removeAll(a.added.toSet())
         if (!a.erased.isNullOrEmpty()) ink.list(a.page).addAll(a.erased)
         invalidate()
     }

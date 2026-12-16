@@ -67,6 +67,40 @@ class Stroke(
         }
     }
 
+    /**
+     * 부분 지우개: 원(x, y, r) 안에 든 부분만 잘라 낸다.
+     * 닿지 않으면 null, 닿으면 남은 조각들(없을 수도 있음)을 돌려준다.
+     */
+    fun cut(x: Float, y: Float, r0: Float): List<Stroke>? {
+        val r = r0 + width / 2
+        if (x < minX - r || x > maxX + r || y < minY - r || y > maxY + r) return null
+        if (!hits(x, y, r0)) return null
+        // 점 사이가 성기면 지우개가 점 사이를 지나칠 수 있어 잘게 나눈 뒤 자른다
+        val step = max(0.5f, r0 / 2)
+        val r2 = r * r
+        val out = ArrayList<Stroke>()
+        var cur: Stroke? = null
+        fun visit(px: Float, py: Float, pp: Float) {
+            val dx = px - x; val dy = py - y
+            if (dx * dx + dy * dy <= r2) { cur = null; return }
+            val c = cur ?: Stroke(kind, color, width, pressure).also { cur = it; out += it }
+            c.add(px, py, pp)
+        }
+        visit(pts[0], pts[1], pts[2])
+        for (i in 1 until n) {
+            val ax = pts[(i - 1) * 3]; val ay = pts[(i - 1) * 3 + 1]; val ap = pts[(i - 1) * 3 + 2]
+            val bx = pts[i * 3]; val by = pts[i * 3 + 1]; val bp = pts[i * 3 + 2]
+            val len = kotlin.math.hypot(bx - ax, by - ay)
+            val k = if (len > step) kotlin.math.ceil(len / step).toInt() else 1
+            for (j in 1 until k) {
+                val t = j.toFloat() / k
+                visit(ax + (bx - ax) * t, ay + (by - ay) * t, ap + (bp - ap) * t)
+            }
+            visit(bx, by, bp)
+        }
+        return out.filter { it.n >= 2 || it.width > 3f }
+    }
+
     fun hits(x: Float, y: Float, r0: Float): Boolean {
         val r = r0 + width / 2
         if (x < minX - r || x > maxX + r || y < minY - r || y > maxY + r) return false

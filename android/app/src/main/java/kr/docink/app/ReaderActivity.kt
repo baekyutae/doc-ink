@@ -82,7 +82,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         }, LinearLayout.LayoutParams(dpi(170f), -2))
 
         val tools = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        for ((k, label) in listOf("hand" to "이동", "pen" to "펜", "hl" to "형광펜", "eraser" to "지우개")) {
+        for ((k, label) in listOf("hand" to "이동", "pen" to "펜", "hl" to "형광펜", "cut" to "지우개", "eraser" to "획 지우개")) {
             val t = iconBtn(label) { setTool(k) }
             toolBtns[k] = t
             tools.addView(t)
@@ -188,7 +188,7 @@ class ReaderActivity : Activity(), DocView.Listener {
                 }
                 view.toolWidth = if (t == "pen") penWidths[penW] else hlWidths[hlW]
             }
-            "eraser" -> {
+            "eraser", "cut" -> {
                 widths(eraserWidths, erW) { i -> erW = i; prefs.putInt("erW", i).apply() }
                 view.toolWidth = eraserWidths[erW]
             }

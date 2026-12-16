@@ -247,6 +247,7 @@ class LibraryActivity : Activity() {
             val parts = ArrayList<String>()
             if (d.pages > 0) parts += "${d.pages}쪽"
             if (d.inkPages > 0) parts += "필기 ${d.inkPages}쪽"
+            if (d.checked > 0) parts += "확인 ${d.checked}/${d.pages}"
             if (d.lastPage > 0) parts += "${d.lastPage + 1}쪽부터"
             if (parts.isEmpty()) parts += fmt.format(Date(d.addedAt))
             meta.text = parts.joinToString(" · ")

@@ -35,6 +35,13 @@ class DocView(context: Context) : View(context) {
         fun onHistoryChanged(canUndo: Boolean, canRedo: Boolean)
         fun onViewChanged()
         fun onRenderError(msg: String)
+        /** 메모·큐 도구로 문서를 눌렀을 때 (문서 단위) */
+        fun onPlace(tool: String, page: Int, x: Float, y: Float) {}
+        /** 메모를 눌렀을 때. fold = 접기 영역을 눌렀는지 */
+        fun onMemoTap(m: Memo, fold: Boolean) {}
+        fun onCueTap(c: Cue) {}
+        /** 메모를 옮기는 등 메모·큐가 바뀌었을 때 */
+        fun onExtrasChanged() {}
     }
 
     var listener: Listener? = null
@@ -54,6 +61,8 @@ class DocView(context: Context) : View(context) {
     private var ph = FloatArray(0)
     private var maxPw = 1f
     var ink = InkBook(); private set
+    var extras = Extras(); private set
+    private val painter = ExtrasPainter()
     private var generation = 0
 
     // ---------- 배치 (확대 1배 기준 px, 실제 = × zoom) ----------
@@ -106,10 +115,11 @@ class DocView(context: Context) : View(context) {
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val budget = 96L * 1024 * 1024
 
-    fun load(r: DocRenderer, book: InkBook, startPage: Int, startZoom: Float) {
+    fun load(r: DocRenderer, book: InkBook, ex: Extras, startPage: Int, startZoom: Float) {
         unload()
         renderer = r
         ink = book
+        extras = ex
         pw = FloatArray(r.pageCount) { r.pageWidth(it) }
         ph = FloatArray(r.pageCount) { r.pageHeight(it) }
         maxPw = pw.maxOrNull() ?: 1f
@@ -236,7 +246,6 @@ class DocView(context: Context) : View(context) {
     private fun drawInk(c: Canvas, i: Int, r: RectF) {
         val list = ink.pages[i]
         val live = active?.takeIf { it.page == i }?.stroke
-        if (list.isNullOrEmpty() && live == null && active?.takeIf { it.page == i && it.erased != null } == null) return
         val k = r.width() / pw[i]
         c.save()
         c.clipRect(r)
@@ -249,6 +258,12 @@ class DocView(context: Context) : View(context) {
             eraserPaint.strokeWidth = 1.5f * dp / k
             c.drawCircle(eraserX, eraserY, max(6f, toolWidth) * dp / k, eraserPaint)
         }
+        val u = ExtrasPainter.unit(pw[i], ph[i])
+        if (extras.cues.isNotEmpty()) {
+            val cur = extras.currentCue()
+            for (q in extras.cues) if (q.page == i) painter.drawCue(c, q, q === cur, u)
+        }
+        for (m in extras.memos) if (m.page == i) painter.drawMemo(c, m, u)
         c.restore()
     }
 
@@ -308,7 +323,50 @@ class DocView(context: Context) : View(context) {
         val added = ArrayList<Stroke>()
     }
     private var active: Active? = null
-    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT }
+    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT, EXTRA, PLACE }
+    private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var downX = 0f
+    private var downY = 0f
+    private var tapPage = -1
+    private var tapDoc = FloatArray(2)
+    private var tapMemo: Memo? = null
+    private var tapCue: Cue? = null
+    private var memoStart = FloatArray(2)
+    private var dragging = false
+    private val hitRect = RectF()
+
+    /** 화면 좌표에서 메모(위에 그려진 것부터)나 큐 깃발을 찾는다 */
+    private fun hitExtra(p: Int, x: Float, y: Float): Boolean {
+        val d = toDoc(p, x, y)
+        val u = ExtrasPainter.unit(pw[p], ph[p])
+        val grow = 6f * dp * pw[p] / pageRect(p, tmp).width() // 손가락이라 조금 넉넉하게
+        tapMemo = null; tapCue = null
+        for (k in extras.memos.indices.reversed()) {
+            val m = extras.memos[k]
+            if (m.page != p) continue
+            painter.memoBounds(m, u, hitRect).inset(-grow, -grow)
+            if (hitRect.contains(d[0], d[1])) { tapMemo = m; break }
+        }
+        if (tapMemo == null) for (q in extras.cues) {
+            if (q.page != p) continue
+            painter.cueBounds(q, u, hitRect).inset(-grow, -grow)
+            if (hitRect.contains(d[0], d[1])) { tapCue = q; break }
+        }
+        if (tapMemo == null && tapCue == null) return false
+        tapPage = p; tapDoc = d; dragging = false
+        tapMemo?.let { memoStart[0] = it.x; memoStart[1] = it.y }
+        return true
+    }
+
+    fun extrasPageW(p: Int) = pw[p]
+    fun extrasPageH(p: Int) = ph[p]
+
+    /** 문서의 그 쪽·높이가 화면 위쪽 1/4 에 오도록 옮긴다 */
+    fun scrollToDoc(p: Int, y: Float) {
+        if (p !in tops.indices) return
+        sy = (tops[p] + y * pageW(p) / pw[p]) * zoom - height / 4f
+        clampScroll(); reportPage(); invalidate()
+    }
     private var mode = Mode.NONE
     private var gesturing = false
     private var lastX = 0f
@@ -353,6 +411,12 @@ class DocView(context: Context) : View(context) {
                 velocity?.addMovement(e)
                 lastX = e.x; lastY = e.y
                 if (isFinger(e, 0) && e.getTouchMajor(0) > palmPx) { mode = Mode.WAIT; return true }
+                downX = e.x; downY = e.y
+                val hp = pageAt(e.x, e.y)
+                if (hp >= 0 && hitExtra(hp, e.x, e.y)) { mode = Mode.EXTRA; return true }
+                if (hp >= 0 && (tool == "memo" || tool == "cue")) {
+                    tapPage = hp; tapDoc = toDoc(hp, e.x, e.y); mode = Mode.PLACE; return true
+                }
                 if (canDraw(e, 0)) {
                     val p = pageAt(e.x, e.y)
                     if (p >= 0) { startDraw(e, p); return true }
@@ -363,6 +427,7 @@ class DocView(context: Context) : View(context) {
                 if (mode == Mode.DRAW && active?.finger == false) return true // 펜으로 쓰는 중 손가락은 무시
                 if (isFinger(e, idx) && e.getTouchMajor(idx) > palmPx && mode == Mode.DRAW) return true
                 if (mode == Mode.DRAW) cancelDraw()
+                if (mode == Mode.EXTRA && dragging) listener?.onExtrasChanged()
                 mode = Mode.MULTI; gesturing = true
                 computeFocus(e, -1)
                 return true
@@ -371,6 +436,18 @@ class DocView(context: Context) : View(context) {
                 velocity?.addMovement(e)
                 when (mode) {
                     Mode.DRAW -> moveDraw(e)
+                    Mode.EXTRA -> {
+                        val far = abs(e.x - downX) + abs(e.y - downY) > slop
+                        val m = tapMemo
+                        if (m != null && (dragging || far)) {
+                            dragging = true
+                            val d = toDoc(tapPage, e.x, e.y)
+                            m.x = (memoStart[0] + d[0] - tapDoc[0]).coerceIn(0f, pw[tapPage] - 20f)
+                            m.y = (memoStart[1] + d[1] - tapDoc[1]).coerceIn(0f, ph[tapPage] - 20f)
+                            invalidate()
+                        } else if (far) { mode = Mode.PAN; gesturing = true; lastX = e.x; lastY = e.y }
+                    }
+                    Mode.PLACE -> if (abs(e.x - downX) + abs(e.y - downY) > slop) { mode = Mode.PAN; gesturing = true; lastX = e.x; lastY = e.y }
                     Mode.PAN -> { scrollByPx(lastX - e.x, lastY - e.y); lastX = e.x; lastY = e.y }
                     Mode.MULTI -> {
                         val ox = focusX; val oy = focusY
@@ -391,6 +468,16 @@ class DocView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 when (mode) {
                     Mode.DRAW -> commitDraw()
+                    Mode.EXTRA -> {
+                        val m = tapMemo; val q = tapCue
+                        if (m != null && dragging) listener?.onExtrasChanged()
+                        else if (m != null) {
+                            val u = ExtrasPainter.unit(pw[tapPage], ph[tapPage])
+                            val fold = m.collapsed || painter.foldZone(m, u, hitRect).contains(tapDoc[0], tapDoc[1])
+                            listener?.onMemoTap(m, fold)
+                        } else if (q != null) listener?.onCueTap(q)
+                    }
+                    Mode.PLACE -> listener?.onPlace(tool, tapPage, tapDoc[0], tapDoc[1])
                     Mode.PAN -> fling()
                     else -> {}
                 }

@@ -28,7 +28,8 @@ object PdfExport {
      * pages 의 쪽들을 out 파일로 내보낸다. 작업 스레드에서 부른다.
      * 필기는 선(벡터)으로 넣어 확대해도 깨지지 않는다.
      */
-    fun write(r: DocRenderer, ink: InkBook, pages: List<Int>, out: File, progress: (Int, Int) -> Unit) {
+    fun write(r: DocRenderer, ink: InkBook, extras: Extras, pages: List<Int>, out: File, progress: (Int, Int) -> Unit) {
+        val painter = ExtrasPainter()
         val pdf = PdfDocument()
         val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
@@ -48,12 +49,11 @@ object PdfExport {
                 val bmp = r.render(i, px.roundToInt().coerceAtLeast(64))
                 c.drawBitmap(bmp, null, Rect(0, 0, info.pageWidth, info.pageHeight), bmpPaint)
                 bmp.recycle()
-                ink.pages[i]?.takeIf { it.isNotEmpty() }?.let { list ->
-                    c.save()
-                    c.scale(info.pageWidth / r.pageWidth(i), info.pageHeight / r.pageHeight(i))
-                    list.forEach { it.draw(c, inkPaint) }
-                    c.restore()
-                }
+                c.save()
+                c.scale(info.pageWidth / r.pageWidth(i), info.pageHeight / r.pageHeight(i))
+                ink.pages[i]?.forEach { it.draw(c, inkPaint) }
+                painter.drawPage(c, extras, i, r.pageWidth(i), r.pageHeight(i))
+                c.restore()
                 pdf.finishPage(page)
             }
             val tmp = File(out.parentFile, out.name + ".tmp")

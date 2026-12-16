@@ -36,12 +36,13 @@ class Store(context: Context) {
         var lastPage: Int = 0,
         var zoom: Float = 1f,
         var folder: String = "",
+        var checked: Int = 0, // 확인 표시한 쪽 수
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("id", id).put("name", name).put("type", type).put("size", size)
             .put("addedAt", addedAt).put("openedAt", openedAt).put("inkedAt", inkedAt)
             .put("pages", pages).put("inkPages", inkPages).put("lastPage", lastPage)
-            .put("zoom", zoom.toDouble()).put("folder", folder)
+            .put("zoom", zoom.toDouble()).put("folder", folder).put("checked", checked)
 
         companion object {
             fun fromJson(o: JSONObject): Doc? {
@@ -53,7 +54,7 @@ class Store(context: Context) {
                     openedAt = o.optLong("openedAt", System.currentTimeMillis()),
                     inkedAt = o.optLong("inkedAt"), pages = o.optInt("pages"), inkPages = o.optInt("inkPages"),
                     lastPage = o.optInt("lastPage"), zoom = o.optDouble("zoom", 1.0).toFloat().takeIf { it.isFinite() && it > 0 } ?: 1f,
-                    folder = o.optString("folder"),
+                    folder = o.optString("folder"), checked = o.optInt("checked"),
                 )
             }
         }
@@ -66,6 +67,7 @@ class Store(context: Context) {
     fun thumbFile(id: String) = File(dir(id), "thumb.jpg")
     private fun metaFile(id: String) = File(dir(id), "meta.json")
     private fun inkFile(id: String) = File(dir(id), "ink.json")
+    private fun extrasFile(id: String) = File(dir(id), "extras.json")
 
     // ---------- 문서 ----------
     @Synchronized
@@ -120,6 +122,15 @@ class Store(context: Context) {
         atomicWrite(inkFile(id), pages.toString())
     }
 
+    /** 메모·쪽 확인·큐 */
+    fun readExtras(id: String): JSONObject =
+        runCatching { JSONObject(extrasFile(id).readText()) }.getOrElse { JSONObject() }
+
+    fun writeExtras(id: String, o: JSONObject) {
+        if (!dir(id).exists()) return
+        atomicWrite(extrasFile(id), o.toString())
+    }
+
     // ---------- 폴더 ----------
     @Synchronized
     fun listFolders(): List<Folder> = runCatching {
@@ -170,7 +181,8 @@ class Store(context: Context) {
             w.write("{\"doc\":"); w.write(d.toJson().toString())
             w.write(",\"file\":\"")
             w.write(Base64.encodeToString(sourceFile(d.id).readBytes(), Base64.NO_WRAP))
-            w.write("\",\"ink\":"); w.write(readInk(d.id).toString()); w.write("}")
+            w.write("\",\"ink\":"); w.write(readInk(d.id).toString())
+            w.write(",\"extras\":"); w.write(readExtras(d.id).toString()); w.write("}")
         }
         w.write("]}")
         w.flush()
@@ -205,6 +217,7 @@ class Store(context: Context) {
             d.folder = fmap[d.folder] ?: ""
             putDoc(d)
             item.optJSONObject("ink")?.let { writeInk(d.id, it) }
+            item.optJSONObject("extras")?.let { writeExtras(d.id, it) }
             thumbFile(d.id).delete()
             n++
         }

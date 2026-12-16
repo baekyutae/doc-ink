@@ -28,6 +28,23 @@ PY
 )
   [ -n "$b" ] && adb shell input tap $b
 }
+# 메모 붙이기
+tap_text "📝 메모"; sleep 1
+adb shell input tap 1500 700; sleep 2
+adb shell input text "BGM%sfade%sout%shere"; sleep 1
+tap_text "확인"; sleep 2
+# 큐 두 개 만들고 하나 완료
+tap_text "🎬 큐 진행"; sleep 2
+for y in 500 900; do
+  tap_text "+ 큐 추가"; sleep 1
+  adb shell input tap 900 $y; sleep 2
+  adb shell input text "11:0$((y/500))"; adb shell input keyevent KEYCODE_TAB
+  adb shell input text "cue$y"; sleep 1
+  tap_text "확인"; sleep 2
+done
+tap_text "✓ 완료하고 다음 큐로"; sleep 2
+tap_text "✓ 확인"; sleep 1
+adb exec-out screencap -p > smoke/3b-extras.png
 tap_text "PDF 내보내기"; sleep 2
 adb exec-out screencap -p > smoke/4-export-menu.png
 tap_text "전체 쪽 → 보내기"; sleep 8

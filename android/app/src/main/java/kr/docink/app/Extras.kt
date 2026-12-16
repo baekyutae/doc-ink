@@ -20,21 +20,25 @@ class Memo(
     var text: String,
     var collapsed: Boolean = false,
     var at: Long = System.currentTimeMillis(),
+    var scale: Float = 1f, // 두 손가락으로 키우고 줄인 배율
 ) {
     internal var layout: StaticLayout? = null
     internal var layoutKey = ""
 
     fun toJson(): JSONObject = JSONObject().put("id", id).put("page", page)
         .put("x", x.toDouble()).put("y", y.toDouble()).put("text", text)
-        .put("collapsed", collapsed).put("at", at)
+        .put("collapsed", collapsed).put("at", at).put("scale", scale.toDouble())
 
     companion object {
+        const val MIN_SCALE = 0.6f
+        const val MAX_SCALE = 3f
         fun fromJson(o: JSONObject): Memo? {
             val text = o.optString("text").takeIf { it.isNotEmpty() } ?: return null
             val x = o.optDouble("x").toFloat(); val y = o.optDouble("y").toFloat()
             if (!x.isFinite() || !y.isFinite()) return null
             return Memo(o.optString("id").ifEmpty { newId() }, o.optInt("page"), x, y, text.take(2000),
-                o.optBoolean("collapsed"), o.optLong("at", System.currentTimeMillis()))
+                o.optBoolean("collapsed"), o.optLong("at", System.currentTimeMillis()),
+                o.optDouble("scale", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(Memo.MIN_SCALE, Memo.MAX_SCALE) ?: 1f)
         }
     }
 }
@@ -116,14 +120,18 @@ class ExtrasPainter {
     private fun pad(u: Float) = 9f * u
 
     /** 메모가 차지하는 사각형(문서 단위) */
-    fun memoBounds(m: Memo, u: Float, out: RectF): RectF {
+    fun memoBounds(m: Memo, u0: Float, out: RectF): RectF {
+        val u = u0 * m.scale
         if (m.collapsed) return out.apply { set(m.x, m.y, m.x + iconSize(u), m.y + iconSize(u)) }
         val l = layoutOf(m, u)
         return out.apply { set(m.x, m.y, m.x + memoWidth(u), m.y + headerH(u) + l.height + pad(u) * 1.6f) }
     }
 
     /** 펼친 메모의 오른쪽 위 ‘접기’ 영역 */
-    fun foldZone(m: Memo, u: Float, out: RectF): RectF =
+    fun foldZone(m: Memo, u0: Float, out: RectF): RectF =
+        foldZoneScaled(m, u0 * m.scale, out)
+
+    private fun foldZoneScaled(m: Memo, u: Float, out: RectF): RectF =
         out.apply { set(m.x + memoWidth(u) - 30f * u, m.y, m.x + memoWidth(u), m.y + 26f * u) }
 
     private fun layoutOf(m: Memo, u: Float): StaticLayout {
@@ -138,8 +146,9 @@ class ExtrasPainter {
         return l
     }
 
-    fun drawMemo(c: Canvas, m: Memo, u: Float) {
-        memoBounds(m, u, r)
+    fun drawMemo(c: Canvas, m: Memo, u0: Float) {
+        memoBounds(m, u0, r)
+        val u = u0 * m.scale
         // 그림자
         fill.color = 0x33000000
         c.drawRoundRect(r.left + 1.5f * u, r.top + 2.5f * u, r.right + 1.5f * u, r.bottom + 2.5f * u, 3f * u, 3f * u, fill)

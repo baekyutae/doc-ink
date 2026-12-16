@@ -157,7 +157,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         dock.addView(iconBtn("－") { view.setZoom(view.zoom / 1.25f) })
         dock.addView(iconBtn("맞춤") { view.setZoom(1f) })
         dock.addView(iconBtn("＋") { view.setZoom(view.zoom * 1.25f) })
-        frame.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dpi(14f), dpi(14f)) })
+        frame.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, 0, 0, dpi(14f)) })
 
         val body = LinearLayout(this)
         body.addView(frame, LinearLayout.LayoutParams(0, -1, 1f))

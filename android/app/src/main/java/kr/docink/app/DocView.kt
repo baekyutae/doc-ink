@@ -323,7 +323,11 @@ class DocView(context: Context) : View(context) {
         val added = ArrayList<Stroke>()
     }
     private var active: Active? = null
-    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT, EXTRA, PLACE }
+    private enum class Mode { NONE, DRAW, PAN, MULTI, WAIT, EXTRA, PLACE, MEMO_SCALE }
+    private var pinchDist0 = 1f
+    private var memoScale0 = 1f
+    private fun dist(e: MotionEvent): Float =
+        if (e.pointerCount < 2) 1f else kotlin.math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)).coerceAtLeast(1f)
     private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private var downX = 0f
     private var downY = 0f
@@ -427,7 +431,16 @@ class DocView(context: Context) : View(context) {
                 if (mode == Mode.DRAW && active?.finger == false) return true // 펜으로 쓰는 중 손가락은 무시
                 if (isFinger(e, idx) && e.getTouchMajor(idx) > palmPx && mode == Mode.DRAW) return true
                 if (mode == Mode.DRAW) cancelDraw()
+                // 메모 위에 손가락을 대고 두 번째 손가락을 놓으면 그 메모의 크기를 바꾼다
+                val m = tapMemo
+                if (mode == Mode.EXTRA && m != null && !m.collapsed) {
+                    if (dragging) { m.x = memoStart[0]; m.y = memoStart[1] }
+                    pinchDist0 = dist(e); memoScale0 = m.scale
+                    mode = Mode.MEMO_SCALE
+                    return true
+                }
                 if (mode == Mode.EXTRA && dragging) listener?.onExtrasChanged()
+                if (mode == Mode.MEMO_SCALE) return true
                 mode = Mode.MULTI; gesturing = true
                 computeFocus(e, -1)
                 return true
@@ -447,6 +460,12 @@ class DocView(context: Context) : View(context) {
                             invalidate()
                         } else if (far) { mode = Mode.PAN; gesturing = true; lastX = e.x; lastY = e.y }
                     }
+                    Mode.MEMO_SCALE -> tapMemo?.let { m ->
+                        if (e.pointerCount >= 2) {
+                            m.scale = (memoScale0 * dist(e) / pinchDist0).coerceIn(Memo.MIN_SCALE, Memo.MAX_SCALE)
+                            invalidate()
+                        }
+                    }
                     Mode.PLACE -> if (abs(e.x - downX) + abs(e.y - downY) > slop) { mode = Mode.PAN; gesturing = true; lastX = e.x; lastY = e.y }
                     Mode.PAN -> { scrollByPx(lastX - e.x, lastY - e.y); lastX = e.x; lastY = e.y }
                     Mode.MULTI -> {
@@ -458,7 +477,9 @@ class DocView(context: Context) : View(context) {
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
-                if (mode == Mode.MULTI) {
+                if (mode == Mode.MEMO_SCALE) {
+                    listener?.onExtrasChanged(); mode = Mode.WAIT
+                } else if (mode == Mode.MULTI) {
                     computeFocus(e, idx)
                     if (e.pointerCount - 1 < 2) mode = Mode.WAIT // 남은 손가락으로 필기되지 않도록
                 } else if (mode == Mode.DRAW && active?.pointerId == e.getPointerId(idx)) {
@@ -484,6 +505,7 @@ class DocView(context: Context) : View(context) {
                 endGesture()
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (mode == Mode.MEMO_SCALE) listener?.onExtrasChanged()
                 if (mode == Mode.DRAW) cancelDraw()
                 endGesture()
             }

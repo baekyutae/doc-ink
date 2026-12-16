@@ -46,6 +46,12 @@ jobs:
           export ANDROID_NDK="$ANDROID_NDK_LATEST_HOME"
           echo "NDK: $ANDROID_NDK_HOME"
           cargo ndk -t arm64-v8a -t x86_64 -P 26 --link-libcxx-shared -o ../app/src/main/jniLibs build --release
+          # rhwp 자체 cdylib 은 쓰지 않는다. 나머지는 디버그 정보를 지워 크기를 줄인다
+          rm -f ../app/src/main/jniLibs/*/librhwp.so
+          STRIP="$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin | head -1)/llvm-strip"
+          "$STRIP" --strip-unneeded ../app/src/main/jniLibs/*/*.so
+          READELF="$(dirname "$STRIP")/llvm-readelf"
+          "$READELF" -d ../app/src/main/jniLibs/arm64-v8a/librhwp_bridge.so | grep NEEDED
           ls -la ../app/src/main/jniLibs/*
 
       - uses: gradle/actions/setup-gradle@v4
@@ -107,6 +113,11 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash android/ci/smoke.sh
+      - name: 확인 화면을 릴리스에 첨부
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v0.3.${{ github.run_number }}" smoke/*.png smoke/ui-*.txt --clobber -R "$GITHUB_REPOSITORY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

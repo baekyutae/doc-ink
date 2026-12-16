@@ -1,0 +1,20 @@
+{
+  "name": "doc-ink",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "한글(hwp, hwpx)·PDF 문서를 태블릿에서 열어 손글씨로 필기하는 웹앱",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview --host"
+  },
+  "dependencies": {
+    "@rhwp/core": "0.9.2",
+    "dompurify": "3.5.1",
+    "pdfjs-dist": "4.10.38"
+  },
+  "devDependencies": {
+    "vite": "8.4.4"
+  }
+}

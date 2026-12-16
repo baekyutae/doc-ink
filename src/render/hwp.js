@@ -3,8 +3,24 @@
 import DOMPurify from 'dompurify';
 import wasmUrl from '@rhwp/core/rhwp_bg.wasm?url';
 
-// rhwp가 한컴 글꼴 대신 쓰는 공개 글꼴. 글꼴이 준비된 뒤 해석해야 줄바꿈 위치가 맞는다.
-const FONTS = ['Noto Sans KR', 'Noto Serif KR', 'Nanum Gothic', 'Nanum Myeongjo'];
+// 한컴 글꼴(함초롬돋움, 김해가야체 등)은 기기에 없으므로 고딕 계열은 나눔고딕, 바탕 계열은 나눔명조로
+// 바꿔 그린다. rhwp가 넣는 긴 대체 글꼴 목록을 그대로 두면 브라우저가 엉뚱한 굵기의 글꼴을 골라
+// 모든 글자가 굵게 보이는 문제가 있었다. 글자 폭 측정과 화면 표시에 같은 글꼴을 써야 줄바꿈이 맞는다.
+const SANS = "'Nanum Gothic', 'Noto Sans KR', sans-serif";
+const SERIF = "'Nanum Myeongjo', 'Noto Serif KR', serif";
+const FONTS = ['Nanum Gothic', 'Nanum Myeongjo'];
+const SERIF_HINT = /batang|바탕|명조|myeong|궁서|gung|times|serif|신명|견명|그래픽|graphic/i;
+
+// 목록의 첫 글꼴(문서가 지정한 원래 글꼴)만 보고 고딕/명조를 정한다
+export function mapFamily(list) {
+  const first = String(list).split(',')[0].replace(/['"]|&apos;|&quot;/g, '').trim();
+  return SERIF_HINT.test(first) && !/sans/i.test(first) ? SERIF : SANS;
+}
+
+function mapFontShorthand(font) {
+  const m = /^(.*?\d+(?:\.\d+)?px(?:\/\S+)?\s+)(.*)$/.exec(font);
+  return m ? m[1] + mapFamily(m[2]) : font;
+}
 
 let ready = null;
 
@@ -17,7 +33,7 @@ function setup(onProgress) {
     globalThis.measureTextWidth = (font, text) => {
       if (!ctx) ctx = document.createElement('canvas').getContext('2d');
       if (font !== last) {
-        ctx.font = font;
+        ctx.font = mapFontShorthand(font);
         last = font;
       }
       return ctx.measureText(text).width;
@@ -117,6 +133,7 @@ export async function openHwp(bytes, { password, onProgress } = {}) {
       const svg = frag.querySelector('svg');
       if (!svg) throw new Error('페이지를 그리지 못했습니다');
       scopeIds(svg, `${tag}p${i}-`);
+      for (const el of svg.querySelectorAll('[font-family]')) el.setAttribute('font-family', mapFamily(el.getAttribute('font-family')));
       svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
       svg.removeAttribute('width');
       svg.removeAttribute('height');

@@ -5,3 +5,5 @@ local.properties
 rhwp-bridge/target/
 app/src/main/jniLibs/
 *.ppm
+keystore/
+*.jks

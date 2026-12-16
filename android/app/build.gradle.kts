@@ -16,13 +16,16 @@ android {
         ndk { abiFilters += (System.getenv("ABIS") ?: "arm64-v8a,x86_64").split(",") }
     }
 
-    // 개인용 배포 서명 키. 같은 키로 서명해야 새 버전을 덮어 설치할 수 있다.
+    // 배포 서명 키는 저장소에 두지 않는다. CI 가 GitHub 비밀값에서 꺼내 파일로 만들고
+    // SIGNING_STORE_FILE / SIGNING_PASSWORD 환경 변수로 알려 준다.
+    val signFile = System.getenv("SIGNING_STORE_FILE")?.let { file(it) }?.takeIf { it.exists() }
+    val signPw = System.getenv("SIGNING_PASSWORD")
     signingConfigs {
-        create("release") {
-            storeFile = file("../keystore/doc-ink.jks")
-            storePassword = "doc-ink-store"
+        if (signFile != null && signPw != null) create("release") {
+            storeFile = signFile
+            storePassword = signPw
             keyAlias = "doc-ink"
-            keyPassword = "doc-ink-store"
+            keyPassword = signPw
         }
     }
 
@@ -31,10 +34,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
-        }
-        debug {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

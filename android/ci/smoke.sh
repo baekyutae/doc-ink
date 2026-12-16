@@ -28,6 +28,8 @@ PY
 )
   [ -n "$b" ] && adb shell input tap $b
 }
+# 화면 키보드를 꺼서(연락처 권한 창 등) 입력 창 단추를 가리지 않게 한다. 글자 입력은 키 이벤트로 그대로 된다
+adb shell ime disable com.android.inputmethod.latin/.LatinIME || true
 # 메모 붙이기
 tap_text "📝 메모"; sleep 1
 adb shell input tap 1500 700; sleep 2

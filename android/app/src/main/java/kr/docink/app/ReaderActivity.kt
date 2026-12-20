@@ -30,8 +30,6 @@ class ReaderActivity : Activity(), DocView.Listener {
     private lateinit var undoBtn: TextView
     private lateinit var redoBtn: TextView
     private val toolBtns = HashMap<String, TextView>()
-    private lateinit var colorRow: LinearLayout
-    private lateinit var widthRow: LinearLayout
 
     private var loaded = false
     private var extrasLoaded: Extras? = null
@@ -70,6 +68,10 @@ class ReaderActivity : Activity(), DocView.Listener {
 
     companion object {
         private const val ACCENT = 0xFF2F6FDE.toInt()
+        private const val INK = 0xFF1B1B1B.toInt()
+        private const val MUTED = 0xFF77736B.toInt()
+        private const val LINE = 0xFFE3E0DA.toInt()
+        private const val SELECTED = 0xFFE6EEFC.toInt()
         private const val REQ_SAVE_PDF = 11
     }
 
@@ -92,52 +94,39 @@ class ReaderActivity : Activity(), DocView.Listener {
     }
 
     // ---------------- 화면 ----------------
+    /*
+     * 화면 구성 (펜 앱들의 공통 틀을 따른다)
+     * - 위 앱 막대: 문서 전체에 대한 일(목록, 찾기, 큐, 진행 모드, 내보내기, 더보기)만
+     * - 왼쪽(또는 오른쪽) 떠 있는 도구판: 필기 도구 + 되돌리기. 고른 도구를 한 번 더 누르면 색·굵기 창
+     * - 아래 떠 있는 쪽 막대: 쪽 넘김·확인·확대
+     */
+    private lateinit var palette: LinearLayout
+    private var toolPopup: android.widget.PopupWindow? = null
+
     private fun buildUi(): View {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE) }
 
         val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpi(4f), dpi(4f), dpi(8f), dpi(4f))
+            setPadding(dpi(4f), dpi(4f), dpi(4f), dpi(4f))
+            minimumHeight = dpi(56f)
         }
-        bar.addView(iconBtn("‹ 목록") { finish() })
+        bar.addView(actionBtn(R.drawable.ic_arrow_back, "목록") { finish() })
         bar.addView(TextView(this).apply {
-            text = doc.name; textSize = 15f; setTextColor(Color.parseColor("#3a3833"))
+            text = doc.name; textSize = 16f; setTextColor(INK)
+            setTypeface(typeface, Typeface.BOLD)
             setSingleLine(); ellipsize = TextUtils.TruncateAt.MIDDLE
-            setPadding(dpi(6f), 0, dpi(10f), 0)
-        }, LinearLayout.LayoutParams(dpi(170f), -2))
-
-        val tools = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        tools.addView(iconBtn("🔍 찾기") { openSearch() })
-        tools.addView(divider())
-        for ((k, label) in listOf("hand" to "이동", "pen" to "펜", "hl" to "형광펜", "cut" to "지우개", "eraser" to "획 지우개", "memo" to "📝 메모")) {
-            val t = iconBtn(label) { setTool(k) }
-            toolBtns[k] = t
-            tools.addView(t)
-        }
-        tools.addView(divider())
-        colorRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        tools.addView(colorRow)
-        widthRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        tools.addView(widthRow)
-        cueBtn = iconBtn("🎬 큐 진행") { toggleCuePanel() }
-        tools.addView(cueBtn)
-        tools.addView(iconBtn("▶ 진행 모드") { startSlide(null) }.apply { setTextColor(ACCENT) })
-        tools.addView(divider())
-        undoBtn = iconBtn("↶ 취소") { view.undo() }
-        redoBtn = iconBtn("↷ 다시") { view.redo() }
-        tools.addView(undoBtn); tools.addView(redoBtn)
-        tools.addView(iconBtn("쪽 지우기") {
-            confirm("${view.page + 1}쪽의 필기를 모두 지웁니다. (‘취소’로 되돌릴 수 있습니다)", "지우기") { view.clearPage() }
-        })
-        tools.addView(divider())
-        tools.addView(iconBtn("PDF 내보내기") { exportMenu() }.apply { setTextColor(ACCENT) })
-        bar.addView(HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false; isFillViewport = true
-            addView(tools)
+            setPadding(dpi(8f), 0, dpi(12f), 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(actionBtn(R.drawable.ic_search, "찾기") { openSearch() })
+        cueBtn = actionBtn(R.drawable.ic_format_list_numbered, "큐") { toggleCuePanel() }
+        bar.addView(cueBtn)
+        bar.addView(actionBtn(R.drawable.ic_slideshow, "진행 모드") { startSlide(null) })
+        bar.addView(actionBtn(R.drawable.ic_ios_share, "내보내기") { exportMenu() })
+        bar.addView(actionBtn(R.drawable.ic_more_vert, null, "더보기") { moreMenu() })
         root.addView(bar)
         topBar = bar
-        topLine = View(this).apply { setBackgroundColor(Color.parseColor("#e3e0da")) }
+        topLine = View(this).apply { setBackgroundColor(LINE) }
         root.addView(topLine, LinearLayout.LayoutParams(-1, 1))
 
         frame = FrameLayout(this)
@@ -145,32 +134,36 @@ class ReaderActivity : Activity(), DocView.Listener {
         frame.addView(view, FrameLayout.LayoutParams(-1, -1))
 
         status = TextView(this).apply {
-            textSize = 17f; gravity = Gravity.CENTER; setTextColor(Color.parseColor("#3a3833"))
+            textSize = 17f; gravity = Gravity.CENTER; setTextColor(INK)
             text = "문서를 여는 중…"
         }
         frame.addView(status, FrameLayout.LayoutParams(-1, -1))
 
-        // 아래 오른쪽: 쪽 표시 + 확대
+        // 필기 도구판
+        palette = buildPalette()
+        frame.addView(palette, paletteParams())
+
+        // 아래 가운데: 쪽 넘김 + 확인 + 확대
         val dock = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(0xEEFFFFFF.toInt(), dp(22f), 1, Color.parseColor("#d6d2ca"))
+            background = rounded(0xF2FFFFFF.toInt(), dp(24f), 1, LINE)
             setPadding(dpi(4f), dpi(2f), dpi(4f), dpi(2f))
-            elevation = dp(3f)
+            elevation = dp(4f)
         }
-        dock.addView(iconBtn("◀ 이전") { turn(-1) })
+        dock.addView(dockBtn(R.drawable.ic_chevron_left, "이전") { turn(-1) })
         // 쪽 번호를 누르면 원하는 쪽으로 이동
         pageLabel = iconBtn("") { askPage() }.apply {
             setTypeface(typeface, Typeface.BOLD)
             background = rounded(Color.parseColor("#f1efea"), dp(10f))
         }
         dock.addView(pageLabel)
-        dock.addView(iconBtn("다음 ▶") { turn(1) })
+        dock.addView(dockBtn(R.drawable.ic_chevron_right, "다음", iconEnd = true) { turn(1) })
         checkBtn = iconBtn("✓ 확인") { toggleCheck() }
         dock.addView(checkBtn)
         dock.addView(divider())
-        dock.addView(iconBtn("－") { view.setZoom(view.zoom / 1.25f) })
+        dock.addView(dockBtn(R.drawable.ic_zoom_out, null, "축소") { view.setZoom(view.zoom / 1.25f) })
         dock.addView(iconBtn("맞춤") { view.setZoom(1f) })
-        dock.addView(iconBtn("＋") { view.setZoom(view.zoom * 1.25f) })
+        dock.addView(dockBtn(R.drawable.ic_zoom_in, null, "확대") { view.setZoom(view.zoom * 1.25f) })
         frame.addView(dock, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { setMargins(0, 0, 0, dpi(14f)) })
         this.dock = dock
 
@@ -192,9 +185,48 @@ class ReaderActivity : Activity(), DocView.Listener {
         return root
     }
 
+    private fun icon(res: Int, color: Int, sizeDp: Float = 24f): android.graphics.drawable.Drawable =
+        getDrawable(res)!!.mutate().apply {
+            setTint(color)
+            val s = dpi(sizeDp); setBounds(0, 0, s, s)
+        }
+
+    /** 앱 막대 단추: 아이콘 + (있으면) 글자 */
+    private fun actionBtn(res: Int, label: String?, desc: String? = label, onClick: () -> Unit) = TextView(this).apply {
+        text = label ?: ""; textSize = 15f; gravity = Gravity.CENTER
+        setTextColor(INK)
+        contentDescription = desc
+        setCompoundDrawablesRelative(icon(res, INK), null, null, null)
+        compoundDrawablePadding = if (label != null) dpi(6f) else 0
+        minWidth = dpi(48f); minHeight = dpi(48f)
+        setPadding(dpi(if (label != null) 12f else 12f), 0, dpi(if (label != null) 14f else 12f), 0)
+        background = rounded(Color.TRANSPARENT, dp(24f))
+        setOnClickListener { onClick() }
+    }
+
+    private fun setActionOn(b: TextView, on: Boolean) {
+        val c = if (on) ACCENT else INK
+        b.background = rounded(if (on) SELECTED else Color.TRANSPARENT, dp(24f))
+        b.setTextColor(c)
+        b.compoundDrawablesRelative[0]?.setTint(c)
+    }
+
+    /** 쪽 막대 단추 */
+    private fun dockBtn(res: Int, label: String?, desc: String? = label, iconEnd: Boolean = false, onClick: () -> Unit) = TextView(this).apply {
+        text = label ?: ""; textSize = 15f; gravity = Gravity.CENTER
+        setTextColor(INK); contentDescription = desc
+        val d = icon(res, INK, 22f)
+        if (iconEnd) setCompoundDrawablesRelative(null, null, d, null) else setCompoundDrawablesRelative(d, null, null, null)
+        compoundDrawablePadding = if (label != null) dpi(2f) else 0
+        minWidth = dpi(44f); minHeight = dpi(44f)
+        setPadding(dpi(8f), 0, dpi(8f), 0)
+        background = rounded(Color.TRANSPARENT, dp(10f))
+        setOnClickListener { onClick() }
+    }
+
     private fun iconBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label; textSize = 15f; gravity = Gravity.CENTER
-        setTextColor(Color.parseColor("#1b1b1b"))
+        setTextColor(INK)
         minWidth = dpi(44f); minHeight = dpi(44f)
         setPadding(dpi(10f), 0, dpi(10f), 0)
         background = rounded(Color.TRANSPARENT, dp(10f))
@@ -202,11 +234,68 @@ class ReaderActivity : Activity(), DocView.Listener {
     }
 
     private fun divider() = View(this).apply {
-        setBackgroundColor(Color.parseColor("#e3e0da"))
+        setBackgroundColor(LINE)
         layoutParams = LinearLayout.LayoutParams(1, dpi(26f)).apply { setMargins(dpi(6f), 0, dpi(6f), 0) }
     }
 
+    // ---------------- 도구판 ----------------
+    private val paletteKeys = listOf("hand", "pen", "hl", "erase", "memo")
+
+    /** 세로로 선 도구 단추(아이콘 위, 이름 아래) */
+    private fun toolBtn(res: Int, label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label; textSize = 11f; gravity = Gravity.CENTER
+        setTextColor(INK)
+        setCompoundDrawablesRelative(null, icon(res, INK), null, null)
+        compoundDrawablePadding = dpi(2f)
+        setPadding(0, dpi(7f), 0, dpi(6f))
+        background = rounded(Color.TRANSPARENT, dp(14f))
+        setOnClickListener { onClick() }
+    }
+
+    private fun buildPalette(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        background = rounded(0xF7FFFFFF.toInt(), dp(20f), 1, LINE)
+        elevation = dp(4f)
+        setPadding(dpi(4f), dpi(6f), dpi(4f), dpi(6f))
+        val items = listOf(
+            Triple("hand", R.drawable.ic_pan_tool, "이동"),
+            Triple("pen", R.drawable.ic_stylus, "펜"),
+            Triple("hl", R.drawable.ic_ink_highlighter, "형광펜"),
+            Triple("erase", R.drawable.ic_ink_eraser, "지우개"),
+            Triple("memo", R.drawable.ic_sticky_note_2, "메모"),
+        )
+        for ((k, res, label) in items) {
+            val b = toolBtn(res, label) { onToolTap(k) }
+            b.setOnLongClickListener { if (k in listOf("pen", "hl", "erase")) { setTool(k); showToolOptions(k) }; true }
+            toolBtns[k] = b
+            addView(b, LinearLayout.LayoutParams(dpi(60f), -2).apply { bottomMargin = dpi(2f) })
+        }
+        addView(View(context).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(dpi(36f), 1).apply { setMargins(0, dpi(6f), 0, dpi(6f)) })
+        undoBtn = toolBtn(R.drawable.ic_undo, "취소") { view.undo() }
+        redoBtn = toolBtn(R.drawable.ic_redo, "다시") { view.redo() }
+        addView(undoBtn, LinearLayout.LayoutParams(dpi(60f), -2))
+        addView(redoBtn, LinearLayout.LayoutParams(dpi(60f), -2))
+    }
+
+    private fun paletteRight() = getSharedPreferences("tools", MODE_PRIVATE).getBoolean("paletteRight", false)
+
+    private fun paletteParams() = FrameLayout.LayoutParams(-2, -2,
+        (if (paletteRight()) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL).apply {
+        setMargins(dpi(10f), 0, dpi(10f), 0)
+    }
+
+    /** 고른 도구를 다시 누르면 색·굵기 창, 다른 도구면 그 도구로 바꾼다 */
+    private fun onToolTap(k: String) {
+        val cur = paletteKeyOf(view.tool)
+        if (k == cur && k in listOf("pen", "hl", "erase")) { showToolOptions(k); return }
+        setTool(k)
+    }
+
+    private fun paletteKeyOf(t: String) = when (t) { "cut", "eraser" -> "erase"; else -> t }
+
     private fun setTool(k: String) {
+        toolPopup?.dismiss()
         if (k == "memo" || k == "cue") {
             if (view.tool != "memo" && view.tool != "cue") prevTool = view.tool
             view.tool = k
@@ -214,66 +303,178 @@ class ReaderActivity : Activity(), DocView.Listener {
             if (k == "memo") toast("메모를 붙일 곳을 누르세요")
             return
         }
-        view.tool = k
-        getSharedPreferences("tools", MODE_PRIVATE).edit().putString("tool", k).apply()
+        val prefs = getSharedPreferences("tools", MODE_PRIVATE)
+        val t = if (k == "erase") prefs.getString("eraserType", "cut") ?: "cut" else k
+        view.tool = t
+        prefs.edit().putString("tool", t).apply()
         applyTool()
     }
 
-    /** 고른 도구에 맞춰 버튼 모양·색·굵기 줄을 다시 만든다 */
+    /** 고른 도구에 맞춰 도구판 모양과 펜 색·굵기를 맞춘다 */
     private fun applyTool() {
         val t = view.tool
+        val sel = paletteKeyOf(t)
         for ((k, b) in toolBtns) {
-            val on = k == t
-            b.background = rounded(if (on) Color.parseColor("#e6eefc") else Color.TRANSPARENT, dp(10f))
-            b.setTextColor(if (on) ACCENT else Color.parseColor("#1b1b1b"))
+            val on = k == sel
+            // 펜·형광펜 아이콘은 지금 고른 색으로 칠해 둔다(무슨 색인지 한눈에)
+            val tint = when (k) {
+                "pen" -> Color.parseColor(penColors[penColor])
+                "hl" -> darker(Color.parseColor(hlColors[hlColor]))
+                else -> if (on) ACCENT else INK
+            }
+            b.compoundDrawablesRelative[1]?.setTint(tint)
+            b.background = rounded(if (on) SELECTED else Color.TRANSPARENT, dp(14f), if (on) dpi(2f) else 0, if (on) ACCENT else Color.TRANSPARENT)
+            b.setTextColor(if (on) ACCENT else INK)
             b.setTypeface(null, if (on) Typeface.BOLD else Typeface.NORMAL)
         }
-        colorRow.removeAllViews(); widthRow.removeAllViews()
-        val prefs = getSharedPreferences("tools", MODE_PRIVATE).edit()
         when (t) {
-            "pen", "hl" -> {
-                val colors = if (t == "pen") penColors else hlColors
-                val sel = if (t == "pen") penColor else hlColor
-                colors.forEachIndexed { i, c ->
-                    colorRow.addView(View(this).apply {
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL; setColor(Color.parseColor(c))
-                            setStroke(dpi(if (i == sel) 3f else 1f), if (i == sel) ACCENT else Color.parseColor("#c9c5bd"))
-                        }
-                        setOnClickListener {
-                            if (t == "pen") { penColor = i; prefs.putInt("penColor", i) } else { hlColor = i; prefs.putInt("hlColor", i) }
-                            prefs.apply(); applyTool()
-                        }
-                    }, LinearLayout.LayoutParams(dpi(30f), dpi(30f)).apply { setMargins(dpi(5f), 0, dpi(5f), 0) })
-                }
-                view.toolColor = Color.parseColor(colors[sel])
-                widths(if (t == "pen") penWidths else hlWidths, if (t == "pen") penW else hlW) { i ->
-                    if (t == "pen") { penW = i; prefs.putInt("penW", i) } else { hlW = i; prefs.putInt("hlW", i) }
-                    prefs.apply()
-                }
-                view.toolWidth = if (t == "pen") penWidths[penW] else hlWidths[hlW]
-            }
-            "eraser", "cut" -> {
-                widths(eraserWidths, erW) { i -> erW = i; prefs.putInt("erW", i).apply() }
-                view.toolWidth = eraserWidths[erW]
-            }
+            "pen" -> { view.toolColor = Color.parseColor(penColors[penColor]); view.toolWidth = penWidths[penW] }
+            "hl" -> { view.toolColor = Color.parseColor(hlColors[hlColor]); view.toolWidth = hlWidths[hlW] }
+            "eraser", "cut" -> view.toolWidth = eraserWidths[erW]
         }
         if (::cueBanner.isInitialized) cueBanner.visible(t == "cue")
         if (t != "cue") cueEdit = null
-        colorRow.visible(colorRow.childCount > 0)
-        widthRow.visible(widthRow.childCount > 0)
     }
 
-    private fun widths(list: List<Float>, sel: Int, pick: (Int) -> Unit) {
+    private fun darker(c: Int): Int {
+        val hsv = FloatArray(3); Color.colorToHSV(c, hsv)
+        hsv[2] *= 0.8f; hsv[1] = minOf(1f, hsv[1] * 1.1f)
+        return Color.HSVToColor(hsv)
+    }
+
+    /** 도구 옆에 뜨는 작은 설정 창: 펜·형광펜은 색과 굵기, 지우개는 방식과 크기 */
+    private fun showToolOptions(k: String) {
+        toolPopup?.dismiss()
+        val anchor = toolBtns[k] ?: return
+        val prefs = getSharedPreferences("tools", MODE_PRIVATE)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.WHITE, dp(16f), 1, LINE)
+            elevation = dp(8f)
+            setPadding(dpi(14f), dpi(12f), dpi(14f), dpi(12f))
+        }
+        fun title(s: String) = TextView(this).apply {
+            text = s; textSize = 13f; setTextColor(MUTED); setPadding(dpi(2f), 0, 0, dpi(6f))
+        }
+        lateinit var refresh: () -> Unit
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(content)
+        refresh = {
+            content.removeAllViews()
+            if (k == "pen" || k == "hl") {
+                val colors = if (k == "pen") penColors else hlColors
+                val selC = if (k == "pen") penColor else hlColor
+                content.addView(title("색"))
+                val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                colors.forEachIndexed { i, c ->
+                    row.addView(View(this).apply {
+                        contentDescription = "색 ${i + 1}"
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL; setColor(Color.parseColor(c))
+                            setStroke(dpi(if (i == selC) 3f else 1f), if (i == selC) ACCENT else Color.parseColor("#c9c5bd"))
+                        }
+                        setOnClickListener {
+                            if (k == "pen") { penColor = i; prefs.edit().putInt("penColor", i).apply() }
+                            else { hlColor = i; prefs.edit().putInt("hlColor", i).apply() }
+                            applyTool(); refresh()
+                        }
+                    }, LinearLayout.LayoutParams(dpi(40f), dpi(40f)).apply { setMargins(dpi(4f), 0, dpi(4f), 0) })
+                }
+                content.addView(row)
+                content.addView(title("굵기").apply { setPadding(dpi(2f), dpi(12f), 0, dpi(6f)) })
+                val widths = if (k == "pen") penWidths else hlWidths
+                val selW = if (k == "pen") penW else hlW
+                content.addView(widthRow(widths.size, selW, Color.parseColor(colors[selC]), if (k == "pen") listOf(2f, 4f, 7f) else listOf(8f, 12f, 17f)) { i ->
+                    if (k == "pen") { penW = i; prefs.edit().putInt("penW", i).apply() } else { hlW = i; prefs.edit().putInt("hlW", i).apply() }
+                    applyTool(); refresh()
+                })
+            } else {
+                content.addView(title("지우는 방식"))
+                val type = prefs.getString("eraserType", "cut") ?: "cut"
+                val row = LinearLayout(this)
+                for ((v, label) in listOf("cut" to "닿은 부분만", "eraser" to "획 전체")) {
+                    row.addView(TextView(this).apply {
+                        text = label; textSize = 15f; gravity = Gravity.CENTER
+                        val on = v == type
+                        setTextColor(if (on) ACCENT else INK)
+                        setTypeface(null, if (on) Typeface.BOLD else Typeface.NORMAL)
+                        background = rounded(if (on) SELECTED else Color.parseColor("#f4f2ee"), dp(10f), if (on) dpi(2f) else 0, ACCENT)
+                        setPadding(dpi(14f), dpi(10f), dpi(14f), dpi(10f))
+                        setOnClickListener {
+                            prefs.edit().putString("eraserType", v).putString("tool", v).apply()
+                            view.tool = v; applyTool(); refresh()
+                        }
+                    }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(6f) })
+                }
+                content.addView(row)
+                content.addView(title("크기").apply { setPadding(dpi(2f), dpi(12f), 0, dpi(6f)) })
+                content.addView(widthRow(eraserWidths.size, erW, Color.parseColor("#9a968e"), listOf(6f, 11f, 18f), dots = true) { i ->
+                    erW = i; prefs.edit().putInt("erW", i).apply(); applyTool(); refresh()
+                })
+            }
+        }
+        refresh()
+        val pop = android.widget.PopupWindow(box, -2, -2, true).apply {
+            isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(8f)
+        }
+        toolPopup = pop
+        // 도구판 바로 옆(화면 안쪽)으로 띄운다
+        box.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val loc = IntArray(2); anchor.getLocationInWindow(loc)
+        val y = (loc[1] + anchor.height / 2 - box.measuredHeight / 2).coerceAtLeast(dpi(8f))
+        val x = if (paletteRight()) loc[0] - box.measuredWidth - dpi(12f) else loc[0] + anchor.width + dpi(16f)
+        pop.showAtLocation(frame, Gravity.NO_GRAVITY, x, y)
+    }
+
+    /** 굵기 고르기: 실제 굵기만큼의 선(또는 점) 세 개 */
+    private fun widthRow(n: Int, sel: Int, color: Int, px: List<Float>, dots: Boolean = false, pick: (Int) -> Unit): View {
         val labels = listOf("가늘게", "보통", "굵게")
-        list.indices.forEach { i ->
-            widthRow.addView(TextView(this).apply {
-                text = labels[i]; textSize = 14f; gravity = Gravity.CENTER
-                minHeight = dpi(40f); setPadding(dpi(9f), 0, dpi(9f), 0)
-                setTextColor(if (i == sel) ACCENT else Color.parseColor("#55524c"))
-                background = rounded(if (i == sel) Color.parseColor("#e6eefc") else Color.TRANSPARENT, dp(10f))
-                setOnClickListener { pick(i); applyTool() }
+        val row = LinearLayout(this)
+        for (i in 0 until n) {
+            val on = i == sel
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                background = rounded(if (on) SELECTED else Color.parseColor("#f4f2ee"), dp(10f), if (on) dpi(2f) else 0, ACCENT)
+                setPadding(0, dpi(8f), 0, dpi(6f))
+                contentDescription = labels.getOrElse(i) { "$i" }
+                setOnClickListener { pick(i) }
+            }
+            val sample = object : View(this) {
+                val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = color; strokeCap = android.graphics.Paint.Cap.ROUND; strokeWidth = dp(px[i])
+                }
+                override fun onDraw(c: android.graphics.Canvas) {
+                    if (dots) c.drawCircle(width / 2f, height / 2f, dp(px[i]) / 2 + dp(2f), p)
+                    else c.drawLine(dp(10f), height / 2f, width - dp(10f), height / 2f, p)
+                }
+            }
+            cell.addView(sample, LinearLayout.LayoutParams(dpi(64f), dpi(24f)))
+            cell.addView(TextView(this).apply {
+                text = labels.getOrElse(i) { "" }; textSize = 12f; gravity = Gravity.CENTER
+                setTextColor(if (on) ACCENT else MUTED)
             })
+            row.addView(cell, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(6f) })
+        }
+        return row
+    }
+
+    /** 자주 쓰지 않는 일은 더보기 메뉴로 */
+    private fun moreMenu() {
+        if (!loaded) return
+        val right = paletteRight()
+        choose("더보기", listOf(
+            "clear" to "이 쪽 필기 모두 지우기",
+            "side" to if (right) "도구판을 왼쪽으로 옮기기" else "도구판을 오른쪽으로 옮기기 (왼손잡이)",
+        )) { k ->
+            when (k) {
+                "clear" -> confirm("${view.page + 1}쪽의 필기를 모두 지웁니다. (‘취소’로 되돌릴 수 있습니다)", "지우기") { view.clearPage() }
+                "side" -> {
+                    getSharedPreferences("tools", MODE_PRIVATE).edit().putBoolean("paletteRight", !right).apply()
+                    palette.layoutParams = paletteParams()
+                }
+            }
         }
     }
 
@@ -581,8 +782,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         val open = !panel.isShown
         panel.visible(open)
         getSharedPreferences("tools", MODE_PRIVATE).edit().putBoolean("cueOpen", open).apply()
-        cueBtn.background = rounded(if (open) Color.parseColor("#e6eefc") else Color.TRANSPARENT, dp(10f))
-        cueBtn.setTextColor(if (open) ACCENT else Color.parseColor("#1b1b1b"))
+        setActionOn(cueBtn, open)
         if (open) refreshCues()
     }
 
@@ -598,8 +798,7 @@ class ReaderActivity : Activity(), DocView.Listener {
             cueBar.requestLayout()
         }
         val open = panel.isShown
-        cueBtn.background = rounded(if (open) Color.parseColor("#e6eefc") else Color.TRANSPARENT, dp(10f))
-        cueBtn.setTextColor(if (open) ACCENT else Color.parseColor("#1b1b1b"))
+        setActionOn(cueBtn, open)
         cueList.removeAllViews()
         if (ex.cues.isEmpty()) {
             cueList.addView(TextView(this).apply {
@@ -799,7 +998,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         slideBackZoom = view.zoom
         slideOn = true
         slideIdx = ex.cues.indexOf(from ?: ex.currentCue() ?: ex.cues[0]).coerceAtLeast(0)
-        topBar.visible(false); topLine.visible(false); dock.visible(false); panel.visible(false)
+        topBar.visible(false); topLine.visible(false); dock.visible(false); panel.visible(false); palette.visible(false)
+        toolPopup?.dismiss()
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
@@ -818,7 +1018,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         removeSlideUi()
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        topBar.visible(true); topLine.visible(true); dock.visible(true)
+        topBar.visible(true); topLine.visible(true); dock.visible(true); palette.visible(true)
         panel.visible(getSharedPreferences("tools", MODE_PRIVATE).getBoolean("cueOpen", false))
         view.tool = getSharedPreferences("tools", MODE_PRIVATE).getString("tool", "pen") ?: "pen"
         applyTool()
@@ -1042,7 +1242,7 @@ class ReaderActivity : Activity(), DocView.Listener {
         addView(searchCount)
         addView(iconBtn("▲") { searchStep(-1) })
         addView(iconBtn("▼") { searchStep(1) })
-        addView(iconBtn("목록") { searchList() })
+        addView(iconBtn("결과 목록") { searchList() })
         addView(iconBtn("✕") { closeSearch() })
     }
 

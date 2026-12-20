@@ -62,6 +62,15 @@ adb exec-out screencap -p > smoke/3e-slide-rotated.png
 adb shell settings put system user_rotation 0; sleep 4
 tap_text "✕ 끝내기"; sleep 3
 adb exec-out screencap -p > smoke/3f-after-slide.png
+# 글자 찾기: 숫자로 찾고(에뮬레이터 입력은 영숫자만) 다음 곳으로, 목록 열기
+tap_text "🔍 찾기"; sleep 2
+adb shell input text "8,100"; sleep 3
+adb exec-out screencap -p > smoke/3g-search.png
+tap_text "▼"; sleep 2
+tap_text "목록"; sleep 2
+adb exec-out screencap -p > smoke/3h-search-list.png
+adb shell input keyevent KEYCODE_BACK; sleep 1
+tap_text "✕"; sleep 1
 tap_text "PDF 내보내기"; sleep 2
 adb exec-out screencap -p > smoke/4-export-menu.png
 tap_text "전체 쪽 → 보내기"; sleep 8

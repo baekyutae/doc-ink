@@ -23,4 +23,7 @@ object HwpNative {
 
     /** 영역 [x,y,w,h](문서 단위)를 폭 width 로 그린 불투명 RGBA. dims 에 [너비, 높이] */
     @JvmStatic external fun renderRegion(handle: Long, page: Int, rect: FloatArray, width: Int, dims: IntArray): ByteArray?
+
+    /** 쪽 글자 위치(한 줄에 런 하나: `x y w h<TAB>글자 경계들<TAB>글자`) */
+    @JvmStatic external fun pageText(handle: Long, page: Int): String?
 }

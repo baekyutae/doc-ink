@@ -23,6 +23,8 @@ interface DocRenderer {
     fun render(i: Int, widthPx: Int): Bitmap
     /** 페이지 i 의 영역 r(문서 단위)만 폭 widthPx 로 선명하게 그린 비트맵 */
     fun renderRegion(i: Int, r: android.graphics.RectF, widthPx: Int): Bitmap
+    /** 글자 찾기용: 쪽의 글자 위치. 지원하지 않으면 null */
+    fun pageText(i: Int): String? = null
     /** 문서 단위 1 이 PDF 포인트(1/72인치)로 얼마인지. 한글 = 96dpi 화소, PDF = 포인트 */
     val pointsPerUnit: Float
     fun close()
@@ -75,6 +77,11 @@ class HwpDocRenderer(bytes: ByteArray, password: String?) : DocRenderer {
         bmp.copyPixelsFromBuffer(ByteBuffer.wrap(px))
         bmp.setHasAlpha(false)
         return bmp
+    }
+
+    override fun pageText(i: Int): String? {
+        check(handle != 0L) { "문서가 닫혔습니다" }
+        return HwpNative.pageText(handle, i)
     }
 
     override fun renderRegion(i: Int, r: android.graphics.RectF, widthPx: Int): Bitmap {

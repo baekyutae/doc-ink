@@ -107,6 +107,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         }, LinearLayout.LayoutParams(dpi(170f), -2))
 
         val tools = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        tools.addView(iconBtn("🔍 찾기") { openSearch() })
+        tools.addView(divider())
         for ((k, label) in listOf("hand" to "이동", "pen" to "펜", "hl" to "형광펜", "cut" to "지우개", "eraser" to "획 지우개", "memo" to "📝 메모")) {
             val t = iconBtn(label) { setTool(k) }
             toolBtns[k] = t
@@ -176,6 +178,10 @@ class ReaderActivity : Activity(), DocView.Listener {
         cueBanner = buildCueBanner()
         cueBanner.visible(false)
         frame.addView(cueBanner, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { setMargins(dpi(8f), dpi(10f), dpi(8f), 0) })
+
+        searchBar = buildSearchBar()
+        searchBar.visible(false)
+        frame.addView(searchBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { setMargins(dpi(8f), dpi(10f), dpi(8f), 0) })
 
         body = LinearLayout(this)
         body.addView(frame, LinearLayout.LayoutParams(0, -1, 1f))
@@ -278,6 +284,7 @@ class ReaderActivity : Activity(), DocView.Listener {
 
     /** 음량 버튼으로도 쪽을 넘긴다 (위 = 이전, 아래 = 다음) */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (loaded && keyCode == android.view.KeyEvent.KEYCODE_F && event.isCtrlPressed) { openSearch(); return true }
         if (loaded && slideOn) when (keyCode) {
             android.view.KeyEvent.KEYCODE_VOLUME_UP, android.view.KeyEvent.KEYCODE_PAGE_UP -> { slideGo(slideIdx - 1); return true }
             android.view.KeyEvent.KEYCODE_VOLUME_DOWN, android.view.KeyEvent.KEYCODE_PAGE_DOWN -> { slideDoneNext(); return true }
@@ -687,6 +694,7 @@ class ReaderActivity : Activity(), DocView.Listener {
     /** 큐 도구를 켠다. edit 가 있으면 그 큐의 영역만 다시 그린다 */
     private fun startCueDraw(edit: Cue?) {
         if (!loaded) return
+        closeSearch()
         setTool("cue")
         cueEdit = edit
         cueBannerText.text = (if (edit == null) "큐로 만들 부분을 손가락으로 끌어 네모로 감싸세요"
@@ -786,6 +794,7 @@ class ReaderActivity : Activity(), DocView.Listener {
             return
         }
         cancelCueTool()
+        closeSearch()
         if (view.tool == "memo") { view.tool = prevTool; applyTool() }
         slideBackZoom = view.zoom
         slideOn = true
@@ -985,9 +994,135 @@ class ReaderActivity : Activity(), DocView.Listener {
     override fun onBackPressed() {
         when {
             slideOn -> exitSlide()
+            ::searchBar.isInitialized && searchBar.isShown -> closeSearch()
             loaded && view.tool == "cue" -> cancelCueTool()
             else -> @Suppress("DEPRECATION") super.onBackPressed()
         }
+    }
+
+    // ---------------- 글자 찾기 ----------------
+    private lateinit var searchBar: View
+    private lateinit var searchInput: android.widget.EditText
+    private lateinit var searchCount: TextView
+    private var searchQuery = ""
+    private val searchTask = Runnable { runSearch(false) }
+
+    private fun buildSearchBar(): View = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        background = rounded(0xF7FFFFFF.toInt(), dp(14f), 1, Color.parseColor("#d6d2ca"))
+        elevation = dp(5f)
+        setPadding(dpi(12f), dpi(2f), dpi(4f), dpi(2f))
+        addView(TextView(context).apply { text = "🔍"; textSize = 16f })
+        searchInput = android.widget.EditText(context).apply {
+            hint = "문서에서 찾기"; setSingleLine(); textSize = 17f
+            background = null
+            setPadding(dpi(8f), dpi(8f), dpi(8f), dpi(8f))
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, _, _ ->
+                main.removeCallbacks(searchTask)
+                if (text.toString().trim() == searchQuery && view.searchHits.isNotEmpty()) searchStep(1) else runSearch(true)
+                hideKeyboard()
+                true
+            }
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    main.removeCallbacks(searchTask)
+                    main.postDelayed(searchTask, 350) // 다 칠 때까지 잠깐 기다렸다가 찾는다
+                }
+            })
+        }
+        addView(searchInput, LinearLayout.LayoutParams(dpi(240f), -2))
+        searchCount = TextView(context).apply {
+            textSize = 14f; setTextColor(Color.parseColor("#77736b")); gravity = Gravity.CENTER
+            minWidth = dpi(64f); setPadding(dpi(6f), 0, dpi(6f), 0)
+            setOnClickListener { searchList() }
+        }
+        addView(searchCount)
+        addView(iconBtn("▲") { searchStep(-1) })
+        addView(iconBtn("▼") { searchStep(1) })
+        addView(iconBtn("목록") { searchList() })
+        addView(iconBtn("✕") { closeSearch() })
+    }
+
+    private fun openSearch() {
+        if (!loaded) return
+        if (view.tool == "cue") cancelCueTool()
+        searchBar.visible(true)
+        searchInput.requestFocus()
+        searchInput.selectAll()
+        val im = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        searchInput.post { im.showSoftInput(searchInput, 0) }
+        // 글자 위치는 미리 읽어 둔다(첫 검색이 빠르게)
+        view.withTextIndex { idx -> if (idx == null) searchCount.text = "지원 안 함" }
+    }
+
+    private fun closeSearch() {
+        if (!::searchBar.isInitialized || !searchBar.isShown) return
+        main.removeCallbacks(searchTask)
+        hideKeyboard()
+        searchBar.visible(false)
+        searchQuery = ""
+        view.setSearch(emptyList(), -1)
+    }
+
+    private fun hideKeyboard() {
+        val im = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        im.hideSoftInputFromWindow(searchInput.windowToken, 0)
+    }
+
+    /** 입력한 글자로 모든 쪽을 찾고, 지금 보는 쪽부터 가장 가까운 곳으로 간다 */
+    private fun runSearch(fromEnter: Boolean) {
+        if (!loaded) return
+        val q = searchInput.text.toString().trim()
+        searchQuery = q
+        if (q.isEmpty()) { searchCount.text = ""; view.setSearch(emptyList(), -1); return }
+        searchCount.text = "찾는 중…"
+        view.withTextIndex { idx ->
+            if (searchQuery != q) return@withTextIndex // 그 사이 글자가 바뀌었다
+            if (idx == null) {
+                searchCount.text = "지원 안 함"
+                toast("PDF 문서는 아직 글자 찾기를 지원하지 않습니다 (한글 문서만 됩니다)")
+                return@withTextIndex
+            }
+            val hits = idx.flatMapIndexed { p, runs -> TextSearch.find(p, runs, q) }
+            if (hits.isEmpty()) {
+                view.setSearch(emptyList(), -1)
+                searchCount.text = "없음"
+                searchCount.setTextColor(Color.parseColor("#d93025"))
+                if (fromEnter) toast("‘$q’을(를) 찾지 못했습니다")
+                return@withTextIndex
+            }
+            searchCount.setTextColor(Color.parseColor("#77736b"))
+            val start = hits.indexOfFirst { it.page >= view.page }.let { if (it < 0) 0 else it }
+            view.setSearch(hits, start)
+            view.showHit(start)
+            refreshSearchCount()
+        }
+    }
+
+    private fun refreshSearchCount() {
+        val n = view.searchHits.size
+        searchCount.text = if (n == 0) "" else "${view.searchCur + 1} / $n"
+    }
+
+    private fun searchStep(d: Int) {
+        val n = view.searchHits.size
+        if (n == 0) { runSearch(true); return }
+        val k = ((view.searchCur + d) % n + n) % n
+        view.showHit(k)
+        refreshSearchCount()
+    }
+
+    /** 찾은 곳을 쪽·앞뒤 글자와 함께 목록으로 보여 주고 고르면 그리로 간다 */
+    private fun searchList() {
+        val hits = view.searchHits
+        if (hits.isEmpty()) return
+        hideKeyboard()
+        choose("‘$searchQuery’ ${hits.size}곳", hits.mapIndexed { k, h ->
+            "$k" to ((if (k == view.searchCur) "▶ " else "") + "${h.page + 1}쪽 · ${h.snippet}")
+        }) { k -> view.showHit(k.toInt()); refreshSearchCount() }
     }
 
     // ---------------- DocView 알림 ----------------

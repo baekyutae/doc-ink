@@ -86,6 +86,23 @@ impl Doc {
     /// 쪽의 일부(문서 단위 x, y, w, h)만 `out_width` 화소 폭으로 그린다. 진행 모드 확대용.
     /// 쪽 전체를 크게 그리지 않고 512화소 조각 단위로 필요한 부분만 그려 메모리를 아낀다.
     /// 반환 바이트는 premultiplied RGBA (투명 바탕)
+    /// 쪽의 글자 위치. 한 줄에 런 하나: `x y w h<TAB>글자별x(쉼표)<TAB>글자`
+    /// (문서 단위, 글자별 x 는 런 왼쪽 기준). JSON 보다 가볍게 넘기려고 줄 형식으로 만든다.
+    pub fn page_text(&self, page: u32) -> Result<String, String> {
+        let js = self.core.get_page_text_layout_native(page).map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&js).map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        for r in v["runs"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            let t = r["text"].as_str().unwrap_or("");
+            if t.trim().is_empty() { continue; }
+            let f = |k: &str| r[k].as_f64().unwrap_or(0.0);
+            let cx: Vec<String> = r["charX"].as_array().map(|a| a.iter().map(|x| format!("{:.1}", x.as_f64().unwrap_or(0.0))).collect()).unwrap_or_default();
+            let t = t.replace(['\t', '\n', '\r'], " ");
+            out.push_str(&format!("{:.1} {:.1} {:.1} {:.1}\t{}\t{}\n", f("x"), f("y"), f("w"), f("h"), cx.join(","), t));
+        }
+        Ok(out)
+    }
+
     pub fn render_region(&self, page: u32, x: f64, y: f64, w: f64, h: f64, out_width: u32) -> Result<(i32, i32, Vec<u8>, usize), String> {
         use rhwp::renderer::layer_renderer::RasterRenderOptions;
         use rhwp::renderer::raster_pixels::RasterRegion;
@@ -216,6 +233,21 @@ mod jni_api {
     #[no_mangle]
     pub extern "system" fn Java_kr_docink_app_hwp_HwpNative_pageCount(mut env: JNIEnv, _c: JClass, h: jlong) -> jint {
         guard(&mut env, 0, || Ok(unsafe { doc(h) }.page_count() as jint))
+    }
+
+    /// 쪽 글자 위치(줄 형식, Doc::page_text 참고). 실패하면 IOException
+    #[no_mangle]
+    pub extern "system" fn Java_kr_docink_app_hwp_HwpNative_pageText(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        page: jint,
+    ) -> jni::sys::jstring {
+        let r = guard(&mut env, None, || unsafe { doc(h) }.page_text(page as u32).map(Some));
+        match r.and_then(|t| env.new_string(t).ok()) {
+            Some(s) => s.into_raw(),
+            None => std::ptr::null_mut(),
+        }
     }
 
     /// [너비, 높이] (페이지 단위, 96dpi 픽셀)

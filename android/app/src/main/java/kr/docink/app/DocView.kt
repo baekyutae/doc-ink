@@ -158,6 +158,7 @@ class DocView(context: Context) : View(context) {
         cache.values.forEach { it.bmp.recycle() }
         cache.clear(); pending.clear()
         slideBmp?.recycle(); slideBmp = null; slideKey = ""
+        textIndex = null; indexing = false; indexWaiters.clear(); searchHits = emptyList(); searchCur = -1
         if (r != null) renderHandler.post { r.close() }
         pw = FloatArray(0); ph = FloatArray(0); tops = FloatArray(0)
         active = null
@@ -371,6 +372,68 @@ class DocView(context: Context) : View(context) {
         return runCatching { Bitmap.createBitmap(pb.bmp, l, t, w, h) }.getOrNull()
     }
 
+    // ---------- 글자 찾기 ----------
+    private var textIndex: List<List<TextRun>>? = null
+    private var indexing = false
+    private val indexWaiters = ArrayList<(List<List<TextRun>>?) -> Unit>()
+    var searchHits: List<Hit> = emptyList(); private set
+    var searchCur = -1; private set
+    private val hitPaint = Paint().apply { color = 0x66FFD400 }
+    private val hitCurPaint = Paint().apply { color = 0x88FF8A00.toInt() }
+    private val hitCurLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0xFFE8590C.toInt() }
+
+    /** 모든 쪽의 글자 위치를 (처음 한 번) 렌더 스레드에서 읽어 온다. 지원하지 않는 문서면 null */
+    fun withTextIndex(cb: (List<List<TextRun>>?) -> Unit) {
+        textIndex?.let { cb(it); return }
+        val r = renderer ?: return cb(null)
+        indexWaiters += cb
+        if (indexing) return
+        indexing = true
+        val gen = generation
+        val n = pw.size
+        renderHandler.post {
+            if (gen != generation) return@post
+            val res = runCatching {
+                val first = r.pageText(0)
+                if (first == null) null
+                else List(n) { i -> TextSearch.parse(if (i == 0) first else r.pageText(i)) }
+            }
+            main.post {
+                indexing = false
+                if (gen != generation) { indexWaiters.clear(); return@post }
+                val idx = res.getOrNull()
+                textIndex = idx
+                val ws = ArrayList(indexWaiters); indexWaiters.clear()
+                ws.forEach { it(idx) }
+            }
+        }
+    }
+
+    fun setSearch(hits: List<Hit>, cur: Int) {
+        searchHits = hits; searchCur = cur
+        invalidate()
+    }
+
+    /** 찾은 곳 k 가 화면 가운데(조금 위)에 오게 옮긴다. 너무 작게 보이면 읽을 만큼 확대 */
+    fun showHit(k: Int) {
+        val h = searchHits.getOrNull(k) ?: return
+        searchCur = k
+        val p = h.page
+        if (p !in tops.indices || width == 0) return
+        val k1 = pageW(p) / pw[p]
+        // 글자 높이가 화면에서 14dp 보다 작으면 그만큼 키운다
+        val textPx = h.bounds.height() * k1 * zoom
+        if (textPx < 14 * dp) { zoom = (zoom * 14 * dp / textPx.coerceAtLeast(1f)).coerceAtMost(maxZoom); relayout() }
+        val left = offsetX() + (marginBase + (fitW - pageW(p)) / 2) * zoom
+        val cx = h.bounds.centerX(); val cy = h.bounds.centerY()
+        val screenX = left + cx * k1 * zoom - sx
+        // 가로는 화면 밖일 때만 옮긴다(세로 스크롤 위주로 읽으니까)
+        if (screenX < width * 0.1f || screenX > width * 0.9f) sx = left + cx * k1 * zoom - width / 2f
+        sy = (tops[p] + cy * k1) * zoom - height * 0.4f
+        clampScroll(); reportPage(); invalidate()
+        listener?.onViewChanged()
+    }
+
     fun pageCount() = pw.size
     fun pageSizeOf(p: Int) = RectF(0f, 0f, pw[p], ph[p])
 
@@ -388,6 +451,16 @@ class DocView(context: Context) : View(context) {
         if (a != null && a.page == i && a.erased != null) {
             eraserPaint.strokeWidth = 1.5f * dp / k
             c.drawCircle(eraserX, eraserY, max(6f, toolWidth) * dp / k, eraserPaint)
+        }
+        if (searchHits.isNotEmpty()) {
+            hitCurLine.strokeWidth = 2f * dp / k
+            searchHits.forEachIndexed { n, h ->
+                if (h.page != i) return@forEachIndexed
+                for (rc in h.rects) {
+                    c.drawRect(rc, if (n == searchCur) hitCurPaint else hitPaint)
+                    if (n == searchCur) c.drawRect(rc, hitCurLine)
+                }
+            }
         }
         val u = ExtrasPainter.unit(pw[i], ph[i])
         if (extras.cues.isNotEmpty() && showCues) {

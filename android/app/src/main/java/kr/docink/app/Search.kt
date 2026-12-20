@@ -85,7 +85,11 @@ object TextSearch {
         while (from > 0 && kotlin.math.abs(runs[from - 1].y - y) < 2f && a - from < 3) from--
         var to = b
         while (to + 1 < runs.size && kotlin.math.abs(runs[to + 1].y - y) < 2f && to - b < 3) to++
-        for (r in from..to) sb.append(runs[r].text)
-        return sb.toString().replace(Regex("\\s+"), " ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
+        for (r in from..to) {
+            // 표 칸처럼 떨어져 있는 덩어리 사이에는 띄어 쓴다
+            if (r > from && runs[r].x > runs[r - 1].x + runs[r - 1].w + 2f) sb.append("  ")
+            sb.append(runs[r].text)
+        }
+        return sb.toString().replace(Regex("[ \\t]{3,}"), "  ").trim().let { if (it.length > 60) it.take(60) + "…" else it }
     }
 }

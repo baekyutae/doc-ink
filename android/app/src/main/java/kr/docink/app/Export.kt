@@ -91,7 +91,8 @@ class ShareProvider : ContentProvider() {
     }
 
     override fun onCreate() = true
-    override fun getType(uri: Uri) = "application/pdf"
+    override fun getType(uri: Uri) =
+        if (uri.lastPathSegment?.endsWith(".apk") == true) "application/vnd.android.package-archive" else "application/pdf"
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw SecurityException("읽기 전용")

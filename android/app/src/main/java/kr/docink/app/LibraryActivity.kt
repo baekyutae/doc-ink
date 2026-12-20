@@ -88,6 +88,62 @@ class LibraryActivity : Activity() {
     override fun onResume() {
         super.onResume()
         reload()
+        // 설치 허용 설정에서 돌아왔으면 이어서 설치
+        val f = pendingApk
+        if (f != null && f.exists() && Updater.ensureInstallAllowedQuiet(this)) { pendingApk = null; Updater.install(this, f) }
+        // 새 버전은 30분에 한 번만 조용히 확인
+        val now = System.currentTimeMillis()
+        if (now - lastCheck > 30 * 60_000L) { lastCheck = now; checkUpdate(manual = false) }
+    }
+
+    // ---------------- 앱 업데이트 ----------------
+    private lateinit var updateBar: LinearLayout
+    private lateinit var updateText: TextView
+    private var latest: Updater.Release? = null
+    private var dismissedCode = 0
+    private var lastCheck = 0L
+    private var pendingApk: java.io.File? = null
+    private var downloading = false
+
+    private fun checkUpdate(manual: Boolean) {
+        if (manual) busy.show("새 버전을 확인하는 중…")
+        Updater.check { rel, err ->
+            if (manual) busy.hide()
+            if (isFinishing) return@check
+            if (rel == null) { if (manual) toast("확인하지 못했습니다: ${err ?: "인터넷 연결을 확인해 주세요"}"); return@check }
+            val cur = Updater.currentCode(this)
+            if (rel.code > cur) {
+                latest = rel
+                if (manual || rel.code != dismissedCode) {
+                    updateText.text = "새 버전 v${rel.name} 이 있습니다 (지금 v${Updater.currentName(this)})"
+                    updateBar.visible(true)
+                }
+                if (manual) startUpdate()
+            } else {
+                updateBar.visible(false)
+                if (manual) toast("최신 버전입니다 (v${Updater.currentName(this)})")
+            }
+        }
+    }
+
+    private fun startUpdate() {
+        val rel = latest ?: return checkUpdate(manual = true)
+        if (downloading) return
+        confirm("v${rel.name} (${rel.size / 1024 / 1024}MB)을 받아 설치할까요?\n\n문서와 필기는 그대로 남습니다.", "받기") {
+            downloading = true
+            busy.show("새 버전을 받는 중… 0%")
+            Updater.download(this, rel, { p -> busy.show("새 버전을 받는 중… $p%") }) { f, err ->
+                downloading = false
+                busy.hide()
+                if (f == null) { toast("받지 못했습니다: ${err ?: ""}"); return@download }
+                updateBar.visible(false)
+                if (Updater.ensureInstallAllowed(this)) Updater.install(this, f)
+                else {
+                    pendingApk = f
+                    toast("‘이 출처 허용’을 켜고 뒤로 돌아오면 설치가 이어집니다")
+                }
+            }
+        }
     }
 
     // ---------------- 화면 ----------------
@@ -106,10 +162,30 @@ class LibraryActivity : Activity() {
         head.addView(TextView(this).apply {
             text = "doc-ink"; textSize = 24f; setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#1b1b1b"))
+        })
+        // 지금 버전. 누르면 새 버전을 확인한다
+        head.addView(TextView(this).apply {
+            text = "v" + Updater.currentName(this@LibraryActivity) + " · 업데이트 확인"
+            textSize = 13f; setTextColor(Color.parseColor("#8a867e"))
+            setPadding(dpi(10f), dpi(10f), dpi(10f), dpi(10f))
+            setOnClickListener { checkUpdate(manual = true) }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(button("백업") { backupMenu() })
         head.addView(button("+ 문서 가져오기", primary = true) { pickFiles() }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(8f) })
         root.addView(head)
+
+        // 새 버전 알림 띠
+        updateBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.parseColor("#e6eefc"), dp(12f), 1, Color.parseColor("#b9cdf3"))
+            setPadding(dpi(16f), dpi(6f), dpi(6f), dpi(6f))
+            updateText = TextView(context).apply { textSize = 15f; setTextColor(Color.parseColor("#1b1b1b")) }
+            addView(updateText, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(button("업데이트", primary = true) { startUpdate() })
+            addView(button("나중에") { visible(false); dismissedCode = latest?.code ?: 0 }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(6f) })
+            visible(false)
+        }
+        root.addView(updateBar, LinearLayout.LayoutParams(-1, -2).apply { setMargins(pad, dpi(4f), pad, dpi(4f)) })
 
         // 검색·정렬
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(pad, dpi(6f), pad, dpi(6f)) }

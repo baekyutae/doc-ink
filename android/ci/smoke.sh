@@ -43,7 +43,7 @@ adb shell input text "BGM%sfade%sout%shere"; sleep 1
 tap_text "+"; sleep 1
 tap_text "pt ▾"; sleep 1
 adb exec-out screencap -p > smoke/3-memo-sizes.png
-tap_text "20 pt"; sleep 1
+tap_text "14 pt"; sleep 1
 adb exec-out screencap -p > smoke/3-memo-dialog.png
 tap_text "확인"; sleep 2
 tap_text "✓ 확인"; sleep 1

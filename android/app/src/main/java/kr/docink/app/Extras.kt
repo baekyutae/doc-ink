@@ -21,18 +21,23 @@ class Memo(
     var collapsed: Boolean = false,
     var at: Long = System.currentTimeMillis(),
     var scale: Float = 1f, // 두 손가락으로 키우고 줄인 배율
-    var textScale: Float = 1f, // 글씨 크기(작게 0.8 · 보통 1 · 크게 1.35 · 아주 크게 1.8)
+    var pt: Float = DEFAULT_PT, // 글씨 크기(포인트, 문서 기준). 10pt = 예전 ‘보통’
 ) {
+    /** 10pt 를 1 로 하는 글씨 배율 */
+    val textScale get() = pt / DEFAULT_PT
     internal var layout: StaticLayout? = null
     internal var layoutKey = ""
 
     fun toJson(): JSONObject = JSONObject().put("id", id).put("page", page)
         .put("x", x.toDouble()).put("y", y.toDouble()).put("text", text)
-        .put("collapsed", collapsed).put("at", at).put("scale", scale.toDouble()).put("ts", textScale.toDouble())
+        .put("collapsed", collapsed).put("at", at).put("scale", scale.toDouble()).put("pt", pt.toDouble())
 
     companion object {
         const val MIN_SCALE = 0.6f
         const val MAX_SCALE = 3f
+        const val DEFAULT_PT = 10f
+        const val MIN_PT = 6f
+        const val MAX_PT = 40f
         fun fromJson(o: JSONObject): Memo? {
             val text = o.optString("text").takeIf { it.isNotEmpty() } ?: return null
             val x = o.optDouble("x").toFloat(); val y = o.optDouble("y").toFloat()
@@ -40,7 +45,9 @@ class Memo(
             return Memo(o.optString("id").ifEmpty { newId() }, o.optInt("page"), x, y, text.take(2000),
                 o.optBoolean("collapsed"), o.optLong("at", System.currentTimeMillis()),
                 o.optDouble("scale", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(Memo.MIN_SCALE, Memo.MAX_SCALE) ?: 1f,
-                o.optDouble("ts", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.5f, 3f) ?: 1f)
+                // v0.3.20 은 배율(ts)로 저장했다 → 포인트로 바꿔 읽는다
+                (if (o.has("pt")) o.optDouble("pt", 10.0) else o.optDouble("ts", 1.0) * DEFAULT_PT)
+                    .toFloat().takeIf { it.isFinite() }?.coerceIn(MIN_PT, MAX_PT) ?: DEFAULT_PT)
         }
     }
 }
@@ -145,6 +152,10 @@ class ExtrasPainter {
     private val BLUE = 0xFF2F6FDE.toInt()
 
     fun memoWidth(u: Float) = 210f * u
+    /** 글씨가 커지면 메모 폭도 같이 넓혀 한 줄 글자 수가 너무 줄지 않게(글씨가 메모 밖으로 나가지 않는다) */
+    fun memoWidth(m: Memo, u: Float) = memoWidth(u) * kotlin.math.sqrt(m.textScale).coerceIn(1f, 2.2f)
+    /** 화면 배율·핀치 배율을 모두 넣은 펼친 메모 폭(문서 단위) */
+    fun memoOuterWidth(m: Memo, u0: Float) = memoWidth(m, u0 * m.scale)
     fun iconSize(u: Float) = 26f * u
     private fun headerH(u: Float) = 18f * u
     private fun pad(u: Float) = 9f * u
@@ -154,7 +165,7 @@ class ExtrasPainter {
         val u = u0 * m.scale
         if (m.collapsed) return out.apply { set(m.x, m.y, m.x + iconSize(u), m.y + iconSize(u)) }
         val l = layoutOf(m, u)
-        return out.apply { set(m.x, m.y, m.x + memoWidth(u), m.y + headerH(u) + l.height + pad(u) * 1.6f) }
+        return out.apply { set(m.x, m.y, m.x + memoWidth(m, u), m.y + headerH(u) + l.height + pad(u) * 1.6f) }
     }
 
     /** 펼친 메모의 오른쪽 위 ‘접기’ 영역 */
@@ -162,14 +173,14 @@ class ExtrasPainter {
         foldZoneScaled(m, u0 * m.scale, out)
 
     private fun foldZoneScaled(m: Memo, u: Float, out: RectF): RectF =
-        out.apply { set(m.x + memoWidth(u) - 30f * u, m.y, m.x + memoWidth(u), m.y + 26f * u) }
+        out.apply { set(m.x + memoWidth(m, u) - 30f * u, m.y, m.x + memoWidth(m, u), m.y + 26f * u) }
 
     private fun layoutOf(m: Memo, u: Float): StaticLayout {
         val key = "${m.text.hashCode()}:$u:${m.textScale}"
         m.layout?.takeIf { m.layoutKey == key }?.let { return it }
         text.textSize = 13.5f * u * m.textScale
         text.color = 0xFF2B2A27.toInt()
-        val w = (memoWidth(u) - 2 * pad(u)).toInt().coerceAtLeast(10)
+        val w = (memoWidth(m, u) - 2 * pad(u)).toInt().coerceAtLeast(10)
         val l = StaticLayout.Builder.obtain(m.text, 0, m.text.length, TextPaint(text), w)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(0f, 1.15f).build()
         m.layout = l; m.layoutKey = key
@@ -202,7 +213,7 @@ class ExtrasPainter {
         val t = java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.KOREAN).format(java.util.Date(m.at))
         c.drawText("메모 · $t", m.x + p, m.y + 13f * u, text)
         line.color = 0xFF8A7A10.toInt(); line.strokeWidth = 1.4f * u
-        c.drawLine(m.x + memoWidth(u) - 20f * u, m.y + 10f * u, m.x + memoWidth(u) - 10f * u, m.y + 10f * u, line)
+        c.drawLine(m.x + memoWidth(m, u) - 20f * u, m.y + 10f * u, m.x + memoWidth(m, u) - 10f * u, m.y + 10f * u, line)
         c.save()
         c.translate(m.x + p, m.y + headerH(u))
         layoutOf(m, u).draw(c)

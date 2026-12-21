@@ -40,7 +40,10 @@ adb shell input keyevent KEYCODE_BACK; sleep 1
 tap_text "메모"; sleep 1
 adb shell input tap 1500 700; sleep 2
 adb shell input text "BGM%sfade%sout%shere"; sleep 1
-tap_text "크게"; sleep 1
+tap_text "+"; sleep 1
+tap_text "pt ▾"; sleep 1
+adb exec-out screencap -p > smoke/3-memo-sizes.png
+tap_text "20 pt"; sleep 1
 adb exec-out screencap -p > smoke/3-memo-dialog.png
 tap_text "확인"; sleep 2
 tap_text "✓ 확인"; sleep 1
@@ -48,6 +51,8 @@ adb exec-out screencap -p > smoke/3b-extras.png
 # 진행 모드: 쪽 전체 → 다음(마지막 쪽 안내) → 쪽 번호로 바로 가기 → 세로 → 끝내기
 tap_text "진행 모드"; sleep 5
 adb exec-out screencap -p > smoke/3c-slide.png
+tap_text "1쪽"; sleep 3
+adb exec-out screencap -p > smoke/3c2-slide-list.png
 tap_text "다음 ▶"; sleep 2
 tap_text "1 / "; sleep 2
 adb exec-out screencap -p > smoke/3d-slide-jump.png

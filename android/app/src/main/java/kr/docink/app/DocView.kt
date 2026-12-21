@@ -278,6 +278,21 @@ class DocView(context: Context) : View(context) {
 
     private fun slidePrefix(q: Cue) = "${q.id}|${q.x},${q.y},${q.w},${q.h}|"
 
+    /** 쪽 목록용 작은 그림. 그리기 줄에 하나씩 얹어 큰 화면 그리기를 오래 막지 않는다. */
+    fun thumb(i: Int, widthPx: Int, cb: (Bitmap?) -> Unit) {
+        val r = renderer ?: return cb(null)
+        if (i !in pw.indices) return cb(null)
+        val gen = generation
+        renderHandler.post {
+            if (gen != generation) { main.post { cb(null) }; return@post }
+            val res = runCatching { r.render(i, widthPx) }
+            main.post {
+                val b = res.getOrNull()
+                if (gen != generation) { b?.recycle(); cb(null) } else cb(b)
+            }
+        }
+    }
+
     private fun requestSlide() {
         val q = slideCue ?: return
         val r = renderer ?: return

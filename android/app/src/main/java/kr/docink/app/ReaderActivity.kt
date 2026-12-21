@@ -637,6 +637,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         closed = true
         main.removeCallbacksAndMessages(null)
         if (::view.isInitialized) view.release()
+        for (b in thumbs.values) b.recycle()
+        thumbs.clear()
         super.onDestroy()
     }
 
@@ -659,12 +661,12 @@ class ReaderActivity : Activity(), DocView.Listener {
         // 한 번 붙이면 원래 도구로 돌아간다(실수로 계속 붙지 않게)
         view.tool = prevTool; applyTool()
         if (tool == "memo") {
-            val last = getSharedPreferences("tools", MODE_PRIVATE).getFloat("memoText", 1f)
-            askMemo("메모", "", last) { text, ts ->
-                val u = ExtrasPainter.unit(view.extrasPageW(page), view.extrasPageH(page))
-                val mx = x.coerceAtMost(view.extrasPageW(page) - ExtrasPainter().memoWidth(u))
-                view.extras.newMemo(page, maxOf(0f, mx), y, text).textScale = ts
-                getSharedPreferences("tools", MODE_PRIVATE).edit().putFloat("memoText", ts).apply()
+            val last = getSharedPreferences("tools", MODE_PRIVATE).getFloat("memoPt", Memo.DEFAULT_PT)
+            askMemo("메모", "", last) { text, pt ->
+                val m = view.extras.newMemo(page, x, y, text)
+                m.pt = pt
+                keepMemoOnPage(m)
+                getSharedPreferences("tools", MODE_PRIVATE).edit().putFloat("memoPt", pt).apply()
                 extrasChanged()
             }
         }
@@ -674,8 +676,10 @@ class ReaderActivity : Activity(), DocView.Listener {
         if (fold) { m.collapsed = !m.collapsed; extrasChanged(); return }
         choose("메모", listOf("edit" to "고치기", "fold" to "접어 두기", "del" to "삭제")) { k ->
             when (k) {
-                "edit" -> askMemo("메모 고치기", m.text, m.textScale) { t, ts ->
-                    m.text = t; m.textScale = ts; m.at = System.currentTimeMillis(); extrasChanged()
+                "edit" -> askMemo("메모 고치기", m.text, m.pt) { t, pt ->
+                    m.text = t; m.pt = pt; m.at = System.currentTimeMillis()
+                    keepMemoOnPage(m)
+                    extrasChanged()
                 }
                 "fold" -> { m.collapsed = true; extrasChanged() }
                 "del" -> confirm("이 메모를 지울까요?", "삭제") { view.extras.memos.remove(m); extrasChanged() }
@@ -683,49 +687,100 @@ class ReaderActivity : Activity(), DocView.Listener {
         }
     }
 
-    /** 여러 줄 메모 입력 창 + 글씨 크기 고르기(고른 크기가 입력 칸에 바로 보인다) */
-    private fun askMemo(title: String, value: String, size: Float, onOk: (String, Float) -> Unit) {
-        val sizes = listOf(0.8f to "작게", 1f to "보통", 1.35f to "크게", 1.8f to "아주 크게")
-        var sel = sizes.minByOrNull { kotlin.math.abs(it.first - size) }?.first ?: 1f
+    /** 글씨를 키워 메모가 넓어져도 쪽 오른쪽 밖으로 나가지 않게 */
+    private fun keepMemoOnPage(m: Memo) {
+        val pw = view.extrasPageW(m.page); val ph = view.extrasPageH(m.page)
+        val w = ExtrasPainter().memoOuterWidth(m, ExtrasPainter.unit(pw, ph))
+        m.x = m.x.coerceAtMost(pw - w).coerceAtLeast(0f)
+    }
+
+    /**
+     * 여러 줄 메모 입력 창 + 글씨 크기(포인트).
+     * 크기 조절은 입력 칸 위 한 줄에만 두고, 입력 칸 글씨가 고른 크기로 바로 바뀐다.
+     */
+    private fun askMemo(title: String, value: String, startPt: Float, onOk: (String, Float) -> Unit) {
+        var pt = startPt.coerceIn(Memo.MIN_PT, Memo.MAX_PT)
         val input = android.widget.EditText(this).apply {
-            setText(value); textSize = 17f * sel; minLines = 3; maxLines = 8
+            setText(value); minLines = 3; maxLines = 8
             gravity = Gravity.TOP or Gravity.START
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
             hint = "예: 내빈 2명 추가 — 호명 순서 맨 끝에"
             setSelection(text.length)
         }
-        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        fun paintRow() {
-            for (i in 0 until row.childCount) {
-                val b = row.getChildAt(i) as TextView
-                val on = sizes[i].first == sel
-                b.setTextColor(if (on) ACCENT else INK)
-                b.setTypeface(null, if (on) Typeface.BOLD else Typeface.NORMAL)
-                b.background = rounded(if (on) SELECTED else Color.parseColor("#f4f2ee"), dp(10f), if (on) dpi(2f) else 0, ACCENT)
+        // PPT·한글 글꼴 크기 칸처럼: 숫자를 직접 치거나, ▾ 목록에서 고르거나, −/+ 로 한 칸씩
+        val ptField = android.widget.EditText(this).apply {
+            textSize = 16f; gravity = Gravity.CENTER; setTextColor(INK); setTypeface(typeface, Typeface.BOLD)
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            setSelectAllOnFocus(true); isSingleLine = true
+            background = rounded(Color.WHITE, dp(8f), dpi(1f), LINE)
+            setPadding(dpi(4f), 0, dpi(4f), 0)
+            contentDescription = "글씨 크기(포인트)"
+        }
+        val sizes = listOf(6f, 8f, 9f, 10f, 11f, 12f, 14f, 16f, 18f, 20f, 24f, 28f, 32f, 36f, 40f)
+        var typing = false
+        fun fmt(v: Float) = if (v % 1f == 0f) v.toInt().toString() else "%.1f".format(v)
+        fun apply(updateField: Boolean = true) {
+            // 입력 칸은 17sp 를 10pt 로 보고 비례해서 보여 준다(너무 크면 칸이 넘치니 위아래를 묶어 둔다)
+            input.textSize = (17f * pt / Memo.DEFAULT_PT).coerceIn(11f, 44f)
+            if (updateField) { typing = true; ptField.setText(fmt(pt)); typing = false }
+        }
+        ptField.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(e: android.text.Editable?) {
+                if (typing) return
+                val v = e?.toString()?.toFloatOrNull() ?: return
+                if (v >= Memo.MIN_PT && v <= Memo.MAX_PT) { pt = v; apply(false) }
+            }
+        })
+        fun commitField() {
+            val v = ptField.text.toString().toFloatOrNull()
+            pt = (v ?: pt).coerceIn(Memo.MIN_PT, Memo.MAX_PT); apply()
+        }
+        ptField.setOnEditorActionListener { _, _, _ -> commitField(); input.requestFocus(); true }
+        ptField.setOnFocusChangeListener { _, f -> if (!f) commitField() }
+        fun step(d: Float) {
+            commitField()
+            // 목록 크기 사이를 오가듯 한 칸씩(10→11→12→14…)
+            pt = if (d > 0) sizes.firstOrNull { it > pt } ?: Memo.MAX_PT
+                 else sizes.lastOrNull { it < pt } ?: Memo.MIN_PT
+            apply()
+        }
+        fun stepBtn(label: String, d: Float) = TextView(this).apply {
+            text = label; textSize = 20f; gravity = Gravity.CENTER; setTextColor(INK)
+            background = rounded(Color.parseColor("#f4f2ee"), dp(10f))
+            contentDescription = if (d > 0) "글씨 키우기" else "글씨 줄이기"
+            setOnClickListener { step(d) }
+        }
+        val drop = TextView(this).apply {
+            text = "pt ▾"; textSize = 14f; gravity = Gravity.CENTER; setTextColor(MUTED)
+            setPadding(dpi(6f), 0, dpi(8f), 0)
+            contentDescription = "글씨 크기 목록"
+            setOnClickListener { v ->
+                val pm = android.widget.PopupMenu(this@ReaderActivity, v)
+                sizes.forEachIndexed { i, z -> pm.menu.add(0, i, i, "${fmt(z)} pt") }
+                pm.setOnMenuItemClickListener { pt = sizes[it.itemId]; apply(); true }
+                pm.show()
             }
         }
-        val label = TextView(this).apply { text = "글씨"; textSize = 14f; setTextColor(MUTED); setPadding(0, 0, dpi(8f), 0) }
-        for ((v, name) in sizes) {
-            row.addView(TextView(this).apply {
-                text = name; gravity = Gravity.CENTER
-                textSize = 13f * v.coerceAtMost(1.35f) // 단추 글자도 크기 차이가 보이게
-                minHeight = dpi(40f); setPadding(dpi(12f), 0, dpi(12f), 0)
-                setOnClickListener { sel = v; input.textSize = 17f * v; paintRow() }
-            }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(6f) })
+        val sizeRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply { text = "글씨 크기"; textSize = 14f; setTextColor(MUTED); setPadding(0, 0, dpi(10f), 0) })
+            addView(stepBtn("−", -1f), LinearLayout.LayoutParams(dpi(44f), dpi(40f)))
+            addView(ptField, LinearLayout.LayoutParams(dpi(60f), dpi(40f)).apply { leftMargin = dpi(6f) })
+            addView(drop, LinearLayout.LayoutParams(-2, dpi(40f)))
+            addView(stepBtn("+", 1f), LinearLayout.LayoutParams(dpi(44f), dpi(40f)))
         }
-        paintRow()
+        apply()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dpi(20f), dpi(8f), dpi(20f), 0)
-            addView(LinearLayout(context).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                addView(label)
-                addView(android.widget.HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(row) })
-            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(8f) })
+            addView(sizeRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(8f) })
             addView(input)
         }
         val d = android.app.AlertDialog.Builder(this).setTitle(title).setView(box)
-            .setPositiveButton("확인") { _, _ -> input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { onOk(it, sel) } }
+            .setPositiveButton("확인") { _, _ -> input.text.toString().trim().takeIf { it.isNotEmpty() }?.let { onOk(it, pt) } }
             .setNegativeButton("취소", null).create()
         d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         d.show(); input.requestFocus()
@@ -756,6 +811,15 @@ class ReaderActivity : Activity(), DocView.Listener {
     private lateinit var sPage: TextView
     private lateinit var sCheck: TextView
     private lateinit var sTool: TextView
+    private lateinit var sListBtn: TextView
+    // 진행 모드 쪽 목록(옆 패널)
+    private var slideList: android.widget.ScrollView? = null
+    private val slideRows = ArrayList<LinearLayout>()
+    private val thumbs = HashMap<Int, android.graphics.Bitmap>()
+    private var thumbLoading = false
+    private var listOn: Boolean
+        get() = getSharedPreferences("tools", MODE_PRIVATE).getBoolean("slideList", true)
+        set(v) { getSharedPreferences("tools", MODE_PRIVATE).edit().putBoolean("slideList", v).apply() }
 
     /** 쪽 전체를 슬라이드 한 장으로(진행 모드 표시용, 저장하지 않는다) */
     private fun pageSlide(p: Int): Cue {
@@ -774,7 +838,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         topBar.visible(false); topLine.visible(false); dock.visible(false); palette.visible(false)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         view.tool = "hand"; applyTool()
         buildSlideUi()
         slideGo(slidePage)
@@ -786,6 +851,8 @@ class ReaderActivity : Activity(), DocView.Listener {
         val p = slidePage
         view.slideCue = null
         removeSlideUi()
+        for (b in thumbs.values) b.recycle()
+        thumbs.clear()
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
         topBar.visible(true); topLine.visible(true); dock.visible(true); palette.visible(true)
@@ -798,8 +865,14 @@ class ReaderActivity : Activity(), DocView.Listener {
     }
 
     private fun removeSlideUi() {
+        // 옆 패널 때문에 frame 을 가로 줄로 옮겨 두었으면 제자리로
+        if (frame.parent !== body) {
+            (frame.parent as? android.view.ViewGroup)?.removeView(frame)
+            body.addView(frame, 0, LinearLayout.LayoutParams(0, -1, 1f))
+        }
         for (v in slideViews) (v.parent as? android.view.ViewGroup)?.removeView(v)
         slideViews.clear()
+        slideList = null; slideRows.clear()
         body.orientation = LinearLayout.HORIZONTAL
         frame.layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
     }
@@ -838,6 +911,8 @@ class ReaderActivity : Activity(), DocView.Listener {
             setBackgroundColor(Color.parseColor("#17191e"))
             setPadding(dpi(12f), dpi(10f), dpi(12f), dpi(10f))
         }
+        sListBtn = slideBtn("☰ 쪽 목록", false) { listOn = !listOn; buildSlideUi(); slideGo(slidePage) }
+        bar.addView(sListBtn, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8f) })
         bar.addView(slideBtn("◀ 이전", false) { slideGo(slidePage - 1) }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dpi(8f) })
         sPage = slideBtn("", false) { askSlidePage() }.apply {
             background = rounded(Color.parseColor("#2a3550"), dp(12f), 1, Color.parseColor("#4a6fbf"))
@@ -853,7 +928,17 @@ class ReaderActivity : Activity(), DocView.Listener {
         bar.addView(slideBtn("다음 ▶", true) { slideGo(slidePage + 1) }, LinearLayout.LayoutParams(0, -2, 1f))
 
         body.orientation = LinearLayout.VERTICAL
-        frame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        if (listOn) {
+            // [문서 | 쪽 목록] 을 한 줄로, 그 아래 막대
+            val row = LinearLayout(this)
+            body.removeView(frame)
+            row.addView(frame, LinearLayout.LayoutParams(0, -1, 1f))
+            row.addView(buildSlideList(), LinearLayout.LayoutParams(dpi(if (isPortrait()) 112f else 150f), -1))
+            body.addView(row, 0, LinearLayout.LayoutParams(-1, 0, 1f))
+            slideViews += row
+        } else {
+            frame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
         body.addView(bar, LinearLayout.LayoutParams(-1, -2))
         slideViews += bar
         refreshSlideTool()
@@ -890,6 +975,91 @@ class ReaderActivity : Activity(), DocView.Listener {
         sCheck.text = if (on) "✓ 확인함" else "✓ 확인"
         sCheck.setTextColor(if (on) Color.WHITE else Color.parseColor("#c9ccd2"))
         sCheck.background = rounded(if (on) Color.parseColor("#1d9a45") else Color.parseColor("#33363d"), dp(12f))
+        sListBtn.background = rounded(if (listOn) Color.parseColor("#2a3550") else Color.parseColor("#33363d"), dp(12f))
+        refreshSlideList()
+    }
+
+    private fun isPortrait() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+
+    /** 옆 패널: 모든 쪽을 작은 그림으로. 누르면 그 쪽으로 바로 */
+    private fun buildSlideList(): View {
+        val n = view.pageCount()
+        val thumbW = dpi(if (isPortrait()) 88f else 122f)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpi(8f), dpi(8f), dpi(8f), dpi(8f))
+        }
+        slideRows.clear()
+        for (p in 0 until n) {
+            val sz = view.pageSizeOf(p)
+            val h = (thumbW * sz.height() / sz.width().coerceAtLeast(1f)).toInt()
+            val img = android.widget.ImageView(this).apply {
+                scaleType = android.widget.ImageView.ScaleType.FIT_XY
+                setBackgroundColor(Color.WHITE)
+                thumbs[p]?.let { setImageBitmap(it) }
+            }
+            val label = TextView(this).apply {
+                textSize = 14f; gravity = Gravity.CENTER; setTextColor(Color.parseColor("#c9ccd2"))
+            }
+            val rowV = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dpi(4f), dpi(4f), dpi(4f), dpi(2f))
+                contentDescription = "${p + 1}쪽으로 가기"
+                addView(img, LinearLayout.LayoutParams(thumbW, h))
+                addView(label, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(2f) })
+                setOnClickListener { slideGo(p) }
+                tag = p
+            }
+            col.addView(rowV, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dpi(6f) })
+            slideRows += rowV
+        }
+        val sv = android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#22252b"))
+            isVerticalScrollBarEnabled = true
+            addView(col)
+        }
+        slideList = sv
+        loadNextThumb()
+        return sv
+    }
+
+    private fun refreshSlideList() {
+        val sv = slideList ?: return
+        for ((p, r) in slideRows.withIndex()) {
+            val cur = p == slidePage
+            val done = p in view.extras.checked
+            r.background = rounded(if (cur) ACCENT else Color.TRANSPARENT, dp(10f))
+            (r.getChildAt(1) as TextView).apply {
+                text = if (done) "${p + 1}쪽 ✓" else "${p + 1}쪽"
+                setTextColor(when { cur -> Color.WHITE; done -> Color.parseColor("#6fd58e"); else -> Color.parseColor("#c9ccd2") })
+                setTypeface(null, if (cur) Typeface.BOLD else Typeface.NORMAL)
+            }
+            (r.getChildAt(0) as android.widget.ImageView).alpha = if (done && !cur) 0.55f else 1f
+        }
+        // 지금 쪽이 보이도록(가운데쯤)
+        sv.post {
+            val r = slideRows.getOrNull(slidePage) ?: return@post
+            val top = r.top; val bottom = r.bottom
+            if (top < sv.scrollY || bottom > sv.scrollY + sv.height)
+                sv.smoothScrollTo(0, (top - (sv.height - r.height) / 2).coerceAtLeast(0))
+        }
+    }
+
+    /** 작은 그림을 하나씩 차례로(지금 쪽 가까운 것부터) */
+    private fun loadNextThumb() {
+        if (thumbLoading || !slideOn || slideList == null) return
+        val n = view.pageCount()
+        val p = (0 until n).sortedBy { kotlin.math.abs(it - slidePage) }.firstOrNull { it !in thumbs } ?: return
+        thumbLoading = true
+        val w = dpi(if (isPortrait()) 88f else 122f).coerceAtMost(240)
+        view.thumb(p, w) { b ->
+            thumbLoading = false
+            if (b == null) return@thumb
+            if (!slideOn) { b.recycle(); return@thumb }
+            thumbs[p] = b
+            (slideRows.getOrNull(p)?.getChildAt(0) as? android.widget.ImageView)?.setImageBitmap(b)
+            loadNextThumb()
+        }
     }
 
     override fun onConfigurationChanged(c: android.content.res.Configuration) {
